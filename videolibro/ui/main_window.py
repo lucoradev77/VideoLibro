@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QInputDialog,
     QFormLayout,
     QGroupBox,
@@ -51,7 +52,7 @@ from PySide6.QtWidgets import (
 from ..i18n import tr
 from .. import __version__
 from ..importer import import_manuscript_file, split_text_into_scenes
-from ..models import Chapter, SceneBlock, VideoBookProject
+from ..models import Chapter, SceneBlock, TimelineEntry, VideoBookProject
 from ..renderer import ExportCancelledError, export_project_to_mp4, render_preview_frame, write_export_log
 from ..sample_generator import build_demo_project
 from ..tts_engine import (
@@ -226,9 +227,6 @@ class TTSBatchWorker(QThread):
                         self.cancelled.emit()
                         return
                     done += 1
-                    if sc.tts_audio_path and Path(sc.tts_audio_path).is_file():
-                        self.progress.emit(int(100 * done / max(1, total)), f"TTS già pronto {done}/{total}...")
-                        continue
                     self.progress.emit(int(100 * done / max(1, total)), f"Generazione TTS {done}/{total}...")
                     ap, dur, timings = synthesize_scene_tts(
                         sc.text,
@@ -374,10 +372,14 @@ class MainWindow(QMainWindow):
         self._player = QMediaPlayer(self)
         self._player.setAudioOutput(self._audio_out)
         self._player.positionChanged.connect(lambda _pos: self._refresh_preview_motion())
+        self._player.mediaStatusChanged.connect(self._on_preview_media_status_changed)
 
         self._bgm_out = QAudioOutput(self)
         self._bgm_player = QMediaPlayer(self)
         self._bgm_player.setAudioOutput(self._bgm_out)
+        self._scene_bgm_out = QAudioOutput(self)
+        self._scene_bgm_player = QMediaPlayer(self)
+        self._scene_bgm_player.setAudioOutput(self._scene_bgm_out)
 
         self._test_timer = QTimer(self)
         self._test_timer.setSingleShot(True)
@@ -399,7 +401,7 @@ class MainWindow(QMainWindow):
         self._fullscreen_preview_label = None
 
         self.setWindowTitle("VideoLibro Studio — Manoscritti in Cinema per TV")
-        self.resize(1420, 900)
+        self.resize(1520, 900)
         self._apply_dark_theme()
         self._build_toolbar()
         self._build_layout()
@@ -567,7 +569,7 @@ class MainWindow(QMainWindow):
         if signature == self._layout_screen_signature:
             return
         self._layout_screen_signature = signature
-        self.top_splitter.setSizes([280, 700, 400])
+        self.top_splitter.setSizes([380, 520, 470])
         self.main_splitter.setSizes([560, 260])
         self._save_layout_settings()
 
@@ -756,9 +758,11 @@ class MainWindow(QMainWindow):
 
         self.main_splitter = QSplitter(Qt.Orientation.Vertical)
         self.top_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.top_splitter.setChildrenCollapsible(False)
 
         # LEFT: Chapters & Scenes tree
         left_panel = QWidget()
+        left_panel.setMinimumWidth(360)
         left_lay = QVBoxLayout(left_panel)
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_hdr_row = QHBoxLayout()
@@ -851,22 +855,40 @@ class MainWindow(QMainWindow):
         self.btn_test_stop.clicked.connect(self.stop_full_preview)
         self.btn_listen = QPushButton("🔊 Ascolta Scena (TTS)")
         self.btn_listen.clicked.connect(self.preview_scene_tts)
+        self.btn_regen_tts = QPushButton(tr(self._lang, "btn_regen_tts"))
+        self.btn_regen_tts.clicked.connect(self.regenerate_scene_tts)
+        self.btn_clear_tts = QPushButton(tr(self._lang, "btn_clear_tts"))
+        self.btn_clear_tts.clicked.connect(self.clear_scene_tts)
 
         hdr_row.addWidget(self.lbl_preview_info)
         hdr_row.addStretch()
-        hdr_row.addWidget(self.btn_test_play)
-        hdr_row.addWidget(self.btn_test_pause)
-        hdr_row.addWidget(self.btn_test_stop)
-        hdr_row.addWidget(self.btn_listen)
+        center_lay.addLayout(hdr_row)
+
+        controls_scroll = QScrollArea()
+        controls_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        controls_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        controls_widget = QWidget()
+        controls_row = QHBoxLayout(controls_widget)
+        controls_row.setContentsMargins(0, 0, 0, 0)
+        controls_row.addStretch()
+        controls_row.addWidget(self.btn_test_play)
+        controls_row.addWidget(self.btn_test_pause)
+        controls_row.addWidget(self.btn_test_stop)
+        controls_row.addWidget(self.btn_listen)
+        controls_row.addWidget(self.btn_regen_tts)
+        controls_row.addWidget(self.btn_clear_tts)
         self.btn_preview_fullscreen = QPushButton("⛶ Anteprima intera")
         self.btn_preview_fullscreen.clicked.connect(self.toggle_preview_fullscreen)
-        hdr_row.addWidget(self.btn_preview_fullscreen)
+        controls_row.addWidget(self.btn_preview_fullscreen)
         self.chk_karaoke = QCheckBox("Effetto Karaoke")
         self.chk_karaoke.setToolTip("Evidenzia le parole durante la lettura, anche nel video esportato")
         self.chk_karaoke.setChecked(self.project.settings.karaoke_enabled)
         self.chk_karaoke.toggled.connect(self._on_karaoke_toggled)
-        hdr_row.addWidget(self.chk_karaoke)
-        center_lay.addLayout(hdr_row)
+        controls_row.addWidget(self.chk_karaoke)
+        controls_scroll.setWidget(controls_widget)
+        center_lay.addWidget(controls_scroll)
 
         self.preview_label = DraggablePreviewLabel()
         self.preview_label.dragMoved = self._on_preview_image_dragged
@@ -877,7 +899,7 @@ class MainWindow(QMainWindow):
 
         # RIGHT: Inspector Tabs
         self.right_tabs = QTabWidget()
-        self.right_tabs.setMinimumWidth(320)
+        self.right_tabs.setMinimumWidth(460)
 
         # Tab 1: Scene & Media
         tab_scene = QWidget()
@@ -912,6 +934,34 @@ class MainWindow(QMainWindow):
         ext_row.addStretch(1)
         ext_row.addWidget(self.btn_extend_media)
         scene_form.addRow(ext_row)
+
+        scene_audio_row = QHBoxLayout()
+        self.edt_scene_audio = QLineEdit()
+        self.edt_scene_audio.setReadOnly(True)
+        self.btn_scene_audio = QPushButton("Audio…")
+        self.btn_scene_audio.clicked.connect(self.pick_scene_audio)
+        self.btn_clear_scene_audio = QPushButton("Rimuovi")
+        self.btn_clear_scene_audio.clicked.connect(self.clear_scene_audio)
+        scene_audio_row.addWidget(self.edt_scene_audio)
+        scene_audio_row.addWidget(self.btn_scene_audio)
+        scene_audio_row.addWidget(self.btn_clear_scene_audio)
+        self.lbl_scene_audio = QLabel("Audio scena (opzionale):")
+        self.lbl_scene_audio_mode = QLabel("Volume musica:")
+        self.lbl_scene_audio_manual = QLabel("Livello manuale:")
+        scene_form.addRow(self.lbl_scene_audio, scene_audio_row)
+        self.chk_scene_audio_ducking = QCheckBox("Automatico: abbassa con la voce")
+        self.chk_scene_audio_ducking.setChecked(True)
+        self.chk_scene_audio_ducking.toggled.connect(self._on_scene_audio_mode_changed)
+        scene_form.addRow(self.lbl_scene_audio_mode, self.chk_scene_audio_ducking)
+        scene_audio_vol_row = QHBoxLayout()
+        self.sld_scene_audio_vol = QSlider(Qt.Orientation.Horizontal)
+        self.sld_scene_audio_vol.setRange(0, 100)
+        self.sld_scene_audio_vol.valueChanged.connect(self._on_scene_audio_volume_changed)
+        self.lbl_scene_audio_vol = QLabel("20%")
+        scene_audio_vol_row.addWidget(self.lbl_scene_audio_manual)
+        scene_audio_vol_row.addWidget(self.sld_scene_audio_vol)
+        scene_audio_vol_row.addWidget(self.lbl_scene_audio_vol)
+        scene_form.addRow("", scene_audio_vol_row)
 
         self.cmb_ken_burns = QComboBox()
         self.cmb_ken_burns.addItems(["zoom_in", "zoom_out", "pan_left", "pan_right", "static"])
@@ -1001,9 +1051,20 @@ class MainWindow(QMainWindow):
         self.edt_ch_audio.setReadOnly(True)
         btn_ch_audio = QPushButton("Audio/Musica...")
         btn_ch_audio.clicked.connect(self.pick_chapter_audio)
+        self.btn_clear_ch_audio = QPushButton(tr(self._lang, "btn_clear_audio"))
+        self.btn_clear_ch_audio.clicked.connect(self.clear_chapter_audio)
         ch_a_row.addWidget(self.edt_ch_audio)
         ch_a_row.addWidget(btn_ch_audio)
+        ch_a_row.addWidget(self.btn_clear_ch_audio)
         tc_form.addRow("Musica Sottofondo:", ch_a_row)
+        self.lbl_ch_audio_global = QLabel(tr(self._lang, "chapter_audio_fallback"))
+        self.chk_ch_audio_global = QCheckBox()
+        self.chk_ch_audio_global.setChecked(True)
+        self.chk_ch_audio_global.toggled.connect(self._on_chapter_edited)
+        ch_audio_fallback_row = QHBoxLayout()
+        ch_audio_fallback_row.addWidget(self.chk_ch_audio_global)
+        ch_audio_fallback_row.addWidget(self.lbl_ch_audio_global)
+        tc_form.addRow("", ch_audio_fallback_row)
 
         vol_row = QHBoxLayout()
         self.sld_ch_vol = QSlider(Qt.Orientation.Horizontal)
@@ -1087,7 +1148,7 @@ class MainWindow(QMainWindow):
         self.top_splitter.addWidget(left_panel)
         self.top_splitter.addWidget(center_panel)
         self.top_splitter.addWidget(self.right_tabs)
-        self.top_splitter.setSizes([280, 700, 400])
+        self.top_splitter.setSizes([380, 520, 470])
 
         # BOTTOM: Multi-track Timeline
         self.bottom_box = QGroupBox("Timeline VideoLibro (Capitoli • Testo • Media • Audio)")
@@ -1133,6 +1194,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_all(self) -> None:
         self._updating_ui = True
+        self.chk_scene_audio_ducking.blockSignals(True)
+        self.sld_scene_audio_vol.blockSignals(True)
         self.chk_karaoke.blockSignals(True)
         self.chk_karaoke.setChecked(self.project.settings.karaoke_enabled)
         self.chk_karaoke.blockSignals(False)
@@ -1159,6 +1222,7 @@ class MainWindow(QMainWindow):
 
         # Settings controls
         s = self.project.settings
+        previous_voice = (s.tts_engine, s.tts_voice, s.tts_rate)
         self.edt_book_title.setText(self.project.title)
         self.edt_book_author.setText(self.project.author)
         eng_idx = self.cmb_tts_engine.findData(s.tts_engine)
@@ -1177,6 +1241,8 @@ class MainWindow(QMainWindow):
         self._updating_ui = False
         self._refresh_timeline_and_preview()
         self._populate_inspector()
+        self.chk_scene_audio_ducking.blockSignals(False)
+        self.sld_scene_audio_vol.blockSignals(False)
 
     def _refresh_timeline_and_preview(self) -> None:
         entries = self.project.compute_timeline()
@@ -1206,10 +1272,27 @@ class MainWindow(QMainWindow):
         )
         self.preview_label.setPixmap(pix)
 
+    def _refresh_active_test_audio(self) -> None:
+        if not self._is_testing:
+            return
+        current_index = self._test_index
+        if not 0 <= current_index < len(self._test_entries):
+            self.stop_full_preview()
+            return
+        current_audio_path = self._test_entries[current_index].bg_audio_path
+        self._test_entries = self.project.compute_timeline()
+        if current_index >= len(self._test_entries):
+            self.stop_full_preview()
+            return
+        if current_audio_path != self._test_entries[current_index].bg_audio_path:
+            self._play_test_entry(current_index)
+
     def _populate_inspector(self) -> None:
         if not self.project.chapters or self._sel_chapter >= len(self.project.chapters):
             return
         self._updating_ui = True
+        self.chk_scene_audio_ducking.blockSignals(True)
+        self.sld_scene_audio_vol.blockSignals(True)
         ch = self.project.chapters[self._sel_chapter]
         self.spin_global_pause.blockSignals(True)
         self.spin_global_pause.setValue(self.project.settings.global_pause_sec)
@@ -1219,7 +1302,12 @@ class MainWindow(QMainWindow):
         self.chk_title_card.setChecked(ch.show_title_card)
         self.edt_ch_media.setText(ch.default_media_path)
         self._select_library_path(self.cmb_chapter_library, ch.default_media_path)
-        self.edt_ch_audio.setText(ch.bg_audio_path)
+        self.edt_ch_audio.setText(
+            ch.bg_audio_path
+            or ("(usa musica globale del libro)" if ch.bg_audio_enabled and self.project.settings.global_bg_audio_path else "(nessuna)")
+        )
+        self.chk_ch_audio_global.setChecked(ch.bg_audio_enabled)
+        self.btn_clear_ch_audio.setEnabled(bool(ch.bg_audio_path))
         vol_pct = int(round(ch.bg_audio_volume * 100))
         self.sld_ch_vol.setValue(vol_pct)
         self.lbl_ch_vol.setText(f"{vol_pct}%")
@@ -1229,6 +1317,18 @@ class MainWindow(QMainWindow):
             self.txt_scene.setEnabled(True)
             self.txt_scene.setPlainText(sc.text)
             self.lbl_scene_media.setText(sc.media_path)
+            self.edt_scene_audio.setText(
+                sc.bg_audio_path or (
+                    "(audio disattivato per questa scena)" if sc.bg_audio_enabled is False
+                    else "(usa audio del capitolo/libro)" if (ch.bg_audio_path or (ch.bg_audio_enabled and self.project.settings.global_bg_audio_path))
+                    else "(nessuno)"
+                )
+            )
+            self.btn_clear_scene_audio.setEnabled(bool(sc.bg_audio_path) or sc.bg_audio_enabled is not False)
+            self.chk_scene_audio_ducking.setChecked(sc.bg_audio_volume is None)
+            self.sld_scene_audio_vol.setValue(round((sc.bg_audio_volume if sc.bg_audio_volume is not None else 0.20) * 100))
+            self.sld_scene_audio_vol.setEnabled(sc.bg_audio_volume is not None)
+            self.lbl_scene_audio_vol.setText(f"{self.sld_scene_audio_vol.value()}%")
             self._select_library_path(self.cmb_scene_library, sc.media_path)
             self.chk_use_ch_media.setChecked(sc.use_chapter_media)
             self.cmb_ken_burns.setCurrentText(sc.ken_burns)
@@ -1243,12 +1343,18 @@ class MainWindow(QMainWindow):
             self.txt_scene.setEnabled(False)
             self.txt_scene.setPlainText("")
             self.lbl_scene_media.setText(ch.default_media_path)
+            self.edt_scene_audio.clear()
+            self.btn_clear_scene_audio.setEnabled(False)
+            self.chk_scene_audio_ducking.setChecked(True)
+            self.sld_scene_audio_vol.setEnabled(False)
             self._select_library_path(self.cmb_scene_library, ch.default_media_path)
             self.spin_image_zoom.setValue(1.0)
             self.spin_image_x.setValue(0.0)
             self.spin_image_y.setValue(0.0)
             self.lbl_preview_info.setText(f"📺 Anteprima TV 16:9 — Copertina: {ch.title}")
         self._updating_ui = False
+        self.chk_scene_audio_ducking.blockSignals(False)
+        self.sld_scene_audio_vol.blockSignals(False)
 
     # ---------- UI Callbacks ----------
 
@@ -1346,6 +1452,18 @@ class MainWindow(QMainWindow):
         self._select_tree_item()
 
     def _on_timeline_selected(self, ch_idx: int, sc_idx: object) -> None:
+        if self._is_testing:
+            target_index = next(
+                (
+                    index
+                    for index, entry in enumerate(self._test_entries)
+                    if entry.chapter_index == ch_idx and entry.scene_index == sc_idx
+                ),
+                None,
+            )
+            if target_index is not None:
+                self._play_test_entry(target_index)
+                return
         self._sel_chapter = ch_idx
         self._sel_scene = sc_idx if isinstance(sc_idx, int) else None
         self._populate_inspector()
@@ -1371,6 +1489,52 @@ class MainWindow(QMainWindow):
         sc.pause_override = self.chk_pause_override.isChecked()
         self.spin_pause.setEnabled(sc.pause_override)
         self._refresh_timeline_and_preview()
+
+    def _on_scene_audio_mode_changed(self, index: int) -> None:
+        if self._updating_ui or self._sel_scene is None or not self.project.chapters:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        if self.chk_scene_audio_ducking.isChecked():
+            scene.bg_audio_volume = None
+            self.sld_scene_audio_vol.setEnabled(False)
+        else:
+            scene.bg_audio_volume = self.sld_scene_audio_vol.value() / 100.0
+            self.sld_scene_audio_vol.setEnabled(True)
+        self._refresh_timeline_and_preview()
+
+    def _on_scene_audio_volume_changed(self, value: int) -> None:
+        self.lbl_scene_audio_vol.setText(f"{value}%")
+        if self._updating_ui or self._sel_scene is None or not self.project.chapters:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        if not self.chk_scene_audio_ducking.isChecked():
+            scene.bg_audio_volume = value / 100.0
+            self._refresh_timeline_and_preview()
+
+    def pick_scene_audio(self) -> None:
+        if self._sel_scene is None or not self.project.chapters:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Seleziona audio scena", str(self.workspace_dir), "Audio (*.mp3 *.wav *.ogg *.m4a)"
+        )
+        if not path:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        scene.bg_audio_path = path
+        scene.bg_audio_enabled = True
+        self._populate_inspector()
+        self._refresh_timeline_and_preview()
+        self._refresh_active_test_audio()
+
+    def clear_scene_audio(self) -> None:
+        if self._sel_scene is None or not self.project.chapters:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        scene.bg_audio_path = ""
+        scene.bg_audio_enabled = False
+        self._populate_inspector()
+        self._refresh_timeline_and_preview()
+        self._refresh_active_test_audio()
 
     def _on_preview_image_dragged(self, dx: float, dy: float) -> None:
         if self._updating_ui or self._sel_scene is None or not self.project.chapters:
@@ -1527,6 +1691,7 @@ class MainWindow(QMainWindow):
         ch.title = self.edt_ch_title.text()
         ch.subtitle = self.edt_ch_sub.text()
         ch.show_title_card = self.chk_title_card.isChecked()
+        ch.bg_audio_enabled = self.chk_ch_audio_global.isChecked()
         vol_pct = self.sld_ch_vol.value()
         self.lbl_ch_vol.setText(f"{vol_pct}%")
         ch.bg_audio_volume = vol_pct / 100.0
@@ -1636,6 +1801,18 @@ class MainWindow(QMainWindow):
         s.font_size = self.spin_font.value()
         s.resolution = self.cmb_res.currentText()
         s.auto_ducking = self.chk_ducking.isChecked()
+        current_voice = (s.tts_engine, s.tts_voice, s.tts_rate)
+        if current_voice != previous_voice:
+            ready = sum(
+                1 for chapter in self.project.chapters for scene in chapter.scenes
+                if scene.tts_audio_path and Path(scene.tts_audio_path).is_file()
+            )
+            if ready:
+                self.lbl_status.setText(
+                    f"Voce aggiornata. {ready} scene hanno ancora il TTS precedente: usa Rigenera TTS oppure Genera TTS per tutto il libro."
+                    if self._lang == "it"
+                    else f"Voice updated. {ready} scenes still have the previous TTS: use Regenerate TTS or Generate TTS for the whole book."
+                )
         self._refresh_timeline_and_preview()
 
     # ---------- Actions ----------
@@ -1937,13 +2114,28 @@ class MainWindow(QMainWindow):
             return
         ch = self.project.chapters[self._sel_chapter]
         ch.bg_audio_path = path
+        ch.bg_audio_enabled = True
         self._populate_inspector()
         self._refresh_timeline_and_preview()
+        self._refresh_active_test_audio()
+
+    def clear_chapter_audio(self) -> None:
+        if not self.project.chapters:
+            return
+        ch = self.project.chapters[self._sel_chapter]
+        ch.bg_audio_path = ""
+        ch.bg_audio_enabled = not self.chk_ch_audio_global.isChecked()
+        self._populate_inspector()
+        self._refresh_timeline_and_preview()
+        self._refresh_active_test_audio()
 
     def preview_scene_tts(self) -> None:
         if self._sel_scene is None:
             return
+        if self._is_testing or self._is_listening_scene:
+            self.stop_full_preview()
         sc = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        self._invalidate_scene_tts(sc)
         self.lbl_status.setText("Generazione anteprima vocale TTS...")
         self._karaoke_timer.stop()
         try:
@@ -1975,6 +2167,14 @@ class MainWindow(QMainWindow):
         self._refresh_timeline_and_preview()
         if not ap:
             return
+        scene_entry = next(
+            entry
+            for entry in self.project.compute_timeline()
+            if entry.kind == "scene"
+            and entry.chapter_index == self._sel_chapter
+            and entry.scene_index == self._sel_scene
+        )
+        self._play_background_audio(scene_entry)
         self._player.setSource(QUrl.fromLocalFile(ap))
         self._audio_out.setVolume(0.95)
         self._player.play()
@@ -1983,7 +2183,37 @@ class MainWindow(QMainWindow):
         self.btn_test_pause.setEnabled(True)
         self.btn_test_stop.setEnabled(True)
         self._karaoke_timer.start()
+        if (
+            scene_entry.bg_audio_path
+            and self.project.settings.auto_ducking
+            and not scene_entry.bg_audio_is_scene_override
+        ):
+            self._start_scene_audio_ducking(scene_entry)
         self.lbl_status.setText(f"Riproduzione TTS ({dur:.1f}s)...")
+
+    def _invalidate_scene_tts(self, scene: SceneBlock) -> None:
+        old_path = scene.tts_audio_path
+        scene.tts_audio_path = ""
+        scene.tts_duration_sec = 0.0
+        scene.word_timings = []
+        if old_path:
+            Path(old_path).unlink(missing_ok=True)
+
+    def regenerate_scene_tts(self) -> None:
+        if self._sel_scene is None or not self.project.chapters:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        self._invalidate_scene_tts(scene)
+        self.preview_scene_tts()
+
+    def clear_scene_tts(self) -> None:
+        if self._sel_scene is None or not self.project.chapters:
+            return
+        scene = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
+        self._invalidate_scene_tts(scene)
+        self._player.stop()
+        self._populate_inspector()
+        self._refresh_timeline_and_preview()
 
     def generate_all_tts(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -2211,6 +2441,10 @@ class MainWindow(QMainWindow):
         self.btn_open.setText(tr(L, "tb_open"))
         self.btn_save.setText(tr(L, "tb_save"))
         self.btn_tts_all.setText(tr(L, "tb_tts_all"))
+        self.btn_regen_tts.setText(tr(L, "btn_regen_tts"))
+        self.btn_clear_tts.setText(tr(L, "btn_clear_tts"))
+        self.btn_clear_ch_audio.setText(tr(L, "btn_clear_audio"))
+        self.lbl_ch_audio_global.setText(tr(L, "chapter_audio_fallback"))
         self.btn_export.setText(tr(L, "tb_export"))
         self.btn_help.setText(tr(L, "tb_help"))
         self.btn_preview_fullscreen.setText("⛶ Schermo intero anteprima" if L == "it" else "⛶ Full-screen preview")
@@ -2239,6 +2473,13 @@ class MainWindow(QMainWindow):
         self.btn_ch_media.setText(tr(L, "btn_ch_media"))
         self.btn_extend_media.setText(tr(L, "btn_extend_media"))
         self.btn_extend_media.setToolTip(tr(L, "tip_extend_media"))
+        self.btn_scene_audio.setText("Audio…" if L == "it" else "Audio…")
+        self.btn_clear_scene_audio.setText("Rimuovi" if L == "it" else "Clear")
+        self.chk_scene_audio_ducking.setText(tr(L, "scene_audio_auto"))
+        self.lbl_scene_audio.setText("Audio scena (opzionale):" if L == "it" else "Scene audio (optional):")
+        self.lbl_scene_audio_mode.setText("Volume musica:" if L == "it" else "Music volume:")
+        self.lbl_scene_audio_manual.setText("Livello manuale:" if L == "it" else "Manual level:")
+        self.lbl_scene_audio_vol.setText(f"{self.sld_scene_audio_vol.value()}%")
         self.chk_title_card.setText(tr(L, "chk_title_card"))
         self.btn_apply_bg_all.setText(tr(L, "btn_apply_bg_all"))
         self.chk_ducking.setText(tr(L, "chk_ducking"))
@@ -2397,12 +2638,22 @@ class MainWindow(QMainWindow):
         self._karaoke_timer.stop()
         self._player.stop()
         self._bgm_player.stop()
+        self._scene_bgm_player.stop()
         self.btn_test_play.setEnabled(True)
         self.btn_test_pause.setEnabled(False)
         self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")
         self.btn_test_stop.setEnabled(False)
         self.timeline.set_playhead(None)
         self.lbl_status.setText("Riproduzione scena fermata." if was_listening else "Anteprima completa fermata.")
+
+    def _on_preview_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if (
+            status == QMediaPlayer.MediaStatus.EndOfMedia
+            and self._is_listening_scene
+            and not self._is_testing
+        ):
+            self.stop_full_preview()
+            self.lbl_status.setText("Riproduzione TTS terminata.")
 
     def _advance_full_preview(self) -> None:
         if not self._is_testing:
@@ -2416,6 +2667,37 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("Anteprima completa terminata.")
             return
         self._play_test_entry(next_idx)
+
+    def _background_audio_tracks(self, entry: TimelineEntry) -> list[tuple[str, float]]:
+        paths = entry.bg_audio_path.split("\0", 1) if entry.bg_audio_path else []
+        if entry.bg_audio_combines_global and len(paths) == 2:
+            return [
+                (paths[0], self.project.settings.global_bg_audio_volume),
+                (paths[1], entry.bg_audio_volume),
+            ]
+        return [(paths[0], entry.bg_audio_volume)] if paths else []
+
+    def _play_background_audio(self, entry: TimelineEntry) -> None:
+        tracks = self._background_audio_tracks(entry)
+        players = (
+            (self._bgm_player, self._bgm_out),
+            (self._scene_bgm_player, self._scene_bgm_out),
+        )
+        for index, (player, audio_output) in enumerate(players):
+            if index >= len(tracks):
+                player.stop()
+                continue
+            path, volume = tracks[index]
+            if not Path(path).is_file():
+                player.stop()
+                continue
+            audio_output.setVolume(max(0.0, min(1.0, volume)))
+            source = QUrl.fromLocalFile(path)
+            if player.source() != source:
+                player.setSource(source)
+            player.setLoops(QMediaPlayer.Loops.Infinite)
+            if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                player.play()
 
     def _play_test_entry(self, idx: int) -> None:
         if not self._is_testing or idx >= len(self._test_entries):
@@ -2431,20 +2713,7 @@ class MainWindow(QMainWindow):
         self._refresh_timeline_and_preview()
         self._player.setPosition(0)
 
-        # Background music with live auto-ducking
-        if entry.bg_audio_path and Path(entry.bg_audio_path).exists():
-            vol = entry.bg_audio_volume
-            if entry.kind == "scene" and self.project.settings.auto_ducking:
-                vol *= self.project.settings.ducking_factor
-            self._bgm_out.setVolume(max(0.0, min(1.0, vol)))
-            bgm_url = QUrl.fromLocalFile(entry.bg_audio_path)
-            if self._bgm_player.source() != bgm_url:
-                self._bgm_player.setSource(bgm_url)
-                self._bgm_player.setLoops(QMediaPlayer.Loops.Infinite)
-            if self._bgm_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                self._bgm_player.play()
-        else:
-            self._bgm_player.stop()
+        self._play_background_audio(entry)
 
         dur_sec = entry.duration_sec
         if entry.kind == "scene":
@@ -2453,6 +2722,11 @@ class MainWindow(QMainWindow):
                 self._audio_out.setVolume(0.95)
                 self._player.setSource(QUrl.fromLocalFile(sc.tts_audio_path))
                 self._player.play()
+                if (entry.bg_audio_path and Path(entry.bg_audio_path).exists()
+                        and self.project.settings.auto_ducking and not entry.bg_audio_is_scene_override):
+                    self._start_scene_audio_ducking(entry)
+                elif entry.bg_audio_path and Path(entry.bg_audio_path).exists():
+                    self._bgm_out.setVolume(max(0.0, min(1.0, entry.bg_audio_volume)))
                 if sc.word_timings:
                     self._karaoke_timer.start()
                 else:
@@ -2469,14 +2743,37 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(f"▶ Test Live ({idx + 1}/{len(self._test_entries)}): {entry.label}")
         self._test_timer.start(max(1200, int(dur_sec * 1000)))
 
+    def _start_scene_audio_ducking(self, entry) -> None:
+        start_volume = max(0.0, min(1.0, entry.bg_audio_volume))
+        duck_volume = start_volume * max(0.0, min(1.0, self.project.settings.ducking_factor))
+        duration_ms = max(0, int(entry.narration_duration_sec * 1000))
+        start_ms = max(0, duration_ms - 550)
+        end_ms = min(int(entry.duration_sec * 1000), duration_ms + 350)
+        fade_ms = max(1, end_ms - start_ms)
+        steps = max(1, fade_ms // 50)
+        for step in range(steps + 1):
+            ratio = min(1.0, step / steps)
+            volume = start_volume + (duck_volume - start_volume) * ratio
+            QTimer.singleShot(start_ms + int(fade_ms * ratio), lambda v=volume: self._bgm_out.setVolume(v))
+        for step in range(1, 8):
+            ratio = step / 7
+            volume = duck_volume + (start_volume - duck_volume) * ratio
+            QTimer.singleShot(duration_ms + step * 50, lambda v=volume: self._bgm_out.setVolume(v))
+
     def toggle_full_preview_pause(self) -> None:
         if self._is_listening_scene and not self._is_testing:
             if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._player.pause()
+                self._bgm_player.pause()
+                self._scene_bgm_player.pause()
                 self._karaoke_timer.stop()
                 self.btn_test_pause.setText("▶ Riprendi" if self._lang == "it" else "▶ Resume")
             else:
                 self._player.play()
+                if self._bgm_player.source().isValid():
+                    self._bgm_player.play()
+                if self._scene_bgm_player.source().isValid():
+                    self._scene_bgm_player.play()
                 self._karaoke_timer.start()
                 self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")
             return
@@ -2489,6 +2786,7 @@ class MainWindow(QMainWindow):
             self._test_timer.stop()
             self._player.pause()
             self._bgm_player.pause()
+            self._scene_bgm_player.pause()
             self._test_paused = True
             self.btn_test_pause.setText("▶ Riprendi" if self._lang == "it" else "▶ Resume")
         else:
@@ -2498,4 +2796,6 @@ class MainWindow(QMainWindow):
                 self._player.play()
             if self._bgm_player.source().isValid():
                 self._bgm_player.play()
+            if self._scene_bgm_player.source().isValid():
+                self._scene_bgm_player.play()
             self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")

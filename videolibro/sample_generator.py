@@ -146,4 +146,8 @@ def build_demo_project(workspace_dir: str | Path) -> VideoBookProject:
         chapters=chapters,
     )
     project.settings.global_bg_audio_path = str(bgm)
+    if chapters and chapters[0].scenes:
+        # Demonstrate per-scene background audio using the bundled ambience.
+        chapters[0].scenes[0].bg_audio_path = str(bgm)
+        chapters[0].scenes[0].bg_audio_volume = 0.25
     return project

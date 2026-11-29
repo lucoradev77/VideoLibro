@@ -165,7 +165,7 @@ class TimelineWidget(QWidget):
                 painter.setBrush(QBrush(a_col))
                 painter.setPen(QPen(QColor("#3D465E"), 1))
                 painter.drawRoundedRect(a_rect, 3, 3)
-                if entry.bg_audio_path:
+                if entry.bg_audio_path and entry.bg_audio_volume > 0:
                     vol_h = max(3.0, 22.0 * min(1.0, entry.bg_audio_volume))
                     painter.fillRect(
                         QRectF(x + 2, 153 + 26 - vol_h, max(2.0, bw - 4), vol_h),

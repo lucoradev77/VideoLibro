@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import sys
 import subprocess
@@ -320,15 +321,19 @@ def synthesize_scene_tts(
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.sha1(
+        f"{engine}\0{voice}\0{rate}\0{clean_text}".encode("utf-8")
+    ).hexdigest()[:12]
+    output_id = f"{scene_id}_{cache_key}"
 
     if engine == "kokoro":
-        wav_path = out_dir / f"tts_{scene_id}.wav"
+        wav_path = out_dir / f"tts_{output_id}.wav"
         _kokoro_tts(clean_text, wav_path, voice=voice, rate=rate)
         dur = get_audio_duration(wav_path)
         return str(wav_path), max(1.5, dur), []
 
     if engine == "edge-tts":
-        mp3_path = out_dir / f"tts_{scene_id}.mp3"
+        mp3_path = out_dir / f"tts_{output_id}.mp3"
         try:
             timings = asyncio.run(_edge_tts_async(clean_text, mp3_path, voice, rate))
             dur = get_audio_duration(mp3_path)
@@ -338,7 +343,7 @@ def synthesize_scene_tts(
             # Automatic fallback: prefer local Kokoro neural voices if downloaded, else SAPI5
             pass
 
-    wav_path = out_dir / f"tts_{scene_id}.wav"
+    wav_path = out_dir / f"tts_{output_id}.wav"
     if kokoro_models_present():
         try:
             _kokoro_tts(clean_text, wav_path, voice=voice, rate=rate)

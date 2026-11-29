@@ -43,6 +43,9 @@ class SceneBlock:
     pause_override: bool = False
     tts_audio_path: str = ""
     tts_duration_sec: float = 0.0
+    bg_audio_path: str = ""
+    bg_audio_enabled: bool | None = None
+    bg_audio_volume: float | None = None
     word_timings: list[dict] = field(default_factory=list)
     use_chapter_media: bool = True
 
@@ -64,6 +67,7 @@ class Chapter:
     default_media_path: str = ""
     default_media_type: MediaType = "none"
     bg_audio_path: str = ""
+    bg_audio_enabled: bool = True
     bg_audio_volume: float = 0.22
     scenes: list[SceneBlock] = field(default_factory=list)
 
@@ -117,8 +121,11 @@ class TimelineEntry:
     duration_sec: float
     media_path: str
     media_type: MediaType
+    narration_duration_sec: float
     bg_audio_path: str
     bg_audio_volume: float
+    bg_audio_is_scene_override: bool
+    bg_audio_combines_global: bool
     has_tts: bool
     pause_sec: float = 0.0
 
@@ -142,7 +149,11 @@ class VideoBookProject:
         entries: list[TimelineEntry] = []
         cursor = 0.0
         for c_idx, ch in enumerate(self.chapters):
-            ch_audio = ch.bg_audio_path or self.settings.global_bg_audio_path
+            ch_audio = (
+                ch.bg_audio_path
+                if ch.bg_audio_path
+                else (self.settings.global_bg_audio_path if ch.bg_audio_enabled else "")
+            )
             ch_vol = ch.bg_audio_volume if ch.bg_audio_path else self.settings.global_bg_audio_volume
 
             if ch.show_title_card:
@@ -156,8 +167,11 @@ class VideoBookProject:
                         duration_sec=ch.title_card_duration,
                         media_path=ch.default_media_path,
                         media_type=ch.default_media_type,
+                        narration_duration_sec=0.0,
                         bg_audio_path=ch_audio,
                         bg_audio_volume=ch_vol,
+                        bg_audio_is_scene_override=False,
+                        bg_audio_combines_global=False,
                         has_tts=False,
                     )
                 )
@@ -166,6 +180,31 @@ class VideoBookProject:
             for s_idx, sc in enumerate(ch.scenes):
                 media_path = ch.default_media_path if sc.use_chapter_media else sc.media_path
                 media_type = ch.default_media_type if sc.use_chapter_media else sc.media_type
+                if sc.bg_audio_enabled is False:
+                    scene_audio_path = ""
+                elif sc.bg_audio_path:
+                    scene_audio_path = sc.bg_audio_path
+                else:
+                    scene_audio_path = ch_audio
+                scene_audio_combined = False
+                if (
+                    sc.bg_audio_path
+                    and not ch.bg_audio_path
+                    and self.settings.global_bg_audio_path
+                    and ch.bg_audio_enabled
+                ):
+                    scene_audio_path = f"{self.settings.global_bg_audio_path}\0{sc.bg_audio_path}"
+                    scene_audio_combined = True
+                scene_audio_volume = (
+                    sc.bg_audio_volume
+                    if sc.bg_audio_volume is not None
+                    else (
+                        (sc.bg_audio_volume if sc.bg_audio_path and sc.bg_audio_volume is not None
+                         else ch.bg_audio_volume if ch.bg_audio_path else self.settings.global_bg_audio_volume)
+                        if scene_audio_path
+                        else 0.0
+                    )
+                )
                 pause = sc.pause_after_sec if sc.pause_override else self.settings.global_pause_sec
                 dur = max(2.0, sc.tts_duration_sec if sc.tts_duration_sec > 0 else sc.duration_sec) + pause
                 preview_txt = sc.text.strip().replace("\n", " ")
@@ -181,8 +220,11 @@ class VideoBookProject:
                         duration_sec=dur,
                         media_path=media_path,
                         media_type=media_type,
-                        bg_audio_path=ch_audio,
-                        bg_audio_volume=ch_vol,
+                        narration_duration_sec=max(2.0, sc.tts_duration_sec if sc.tts_duration_sec > 0 else sc.duration_sec),
+                        bg_audio_path=scene_audio_path,
+                        bg_audio_volume=scene_audio_volume,
+                        bg_audio_is_scene_override=bool(sc.bg_audio_path or sc.bg_audio_enabled is False),
+                        bg_audio_combines_global=scene_audio_combined,
                         has_tts=bool(sc.tts_audio_path),
                         pause_sec=pause,
                     )
@@ -251,9 +293,12 @@ class VideoBookProject:
                 sc.media_path = self._localize_media_path(
                     sc.media_path, media_dir, copied_cache
                 )
-            sc.tts_audio_path = self._localize_media_path(
-                sc.tts_audio_path, media_dir, copied_cache
-            )
+                sc.bg_audio_path = self._localize_media_path(
+                    sc.bg_audio_path, media_dir, copied_cache
+                )
+                sc.tts_audio_path = self._localize_media_path(
+                    sc.tts_audio_path, media_dir, copied_cache
+                )
         return media_dir
 
     def save(self, path: str | Path) -> None:
@@ -267,10 +312,13 @@ class VideoBookProject:
     def load(cls, path: str | Path) -> "VideoBookProject":
         with Path(path).open("r", encoding="utf-8") as f:
             raw = json.load(f)
-        settings = ProjectSettings(**raw.get("settings", {}))
+        settings_raw = raw.get("settings", {})
+        settings_fields = ProjectSettings.__dataclass_fields__
+        settings = ProjectSettings(**{k: v for k, v in settings_raw.items() if k in settings_fields})
         chapters: list[Chapter] = []
         for ch_raw in raw.get("chapters", []):
-            scenes = [SceneBlock(**s) for s in ch_raw.get("scenes", [])]
+            scene_fields = SceneBlock.__dataclass_fields__
+            scenes = [SceneBlock(**{k: v for k, v in s.items() if k in scene_fields}) for s in ch_raw.get("scenes", [])]
             ch_data = {k: v for k, v in ch_raw.items() if k != "scenes"}
             chapters.append(Chapter(**ch_data, scenes=scenes))
         return cls(
