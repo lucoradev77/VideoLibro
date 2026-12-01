@@ -33,7 +33,7 @@ If you'd like to use it, improve it, or simply explore the code, you're very wel
   - *Sottotitoli Cinema* (crisp movie-style subtitles)
   - *Pagina Antica* (warm parchment card with serif typography)
 - **Neural TTS (`edge-tts`) + Offline Fallback**: natural voices with automatic scene duration sync, plus offline Windows SAPI5 fallback.
-- **Visual & Audio Direction**: **Ken Burns** motion on images (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`), looping background video clips, per-chapter background music with **volume slider**, and automatic **Auto-Ducking** during narration.
+- **Visual & Audio Direction**: **Ken Burns** motion on images (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`), looping background video clips, per-chapter background music with **volume slider**, and automatic **Auto-Ducking** during narration. **Use on timeline for whole chapter** in the Chapter & Music panel creates a continuous clip; click an empty part of the track to place more songs in sequence. Duration, looping, volume, moving, trimming, and splitting are all adjustable.
 - **Full HD MP4 Export (H.264 / AAC)**: ready for any Smart TV, USB drive, Plex, or YouTube.
 - **Saveable Projects (`.vlibro`)**: save your timeline and come back to edit anytime.
 

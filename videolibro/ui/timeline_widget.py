@@ -2,40 +2,70 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QAbstractScrollArea, QWidget
 
 from ..i18n import tr
-from ..models import TimelineEntry
+from ..models import TimelineAudioClip, TimelineEntry
 
 
 class TimelineWidget(QWidget):
     """Custom-painted multi-track timeline (Chapters, Scenes/Text, Media, Audio)."""
 
     entrySelected = Signal(int, object)  # (chapter_index, scene_index_or_None)
+    audioClipSelected = Signal(int, float)
+    audioClipEdited = Signal(int)
+    audioPositionSelected = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._entries: list[TimelineEntry] = []
+        self._audio_clips: list[TimelineAudioClip] = []
         self._total_duration: float = 0.0
         self._px_per_sec: float = 28.0
         self._selected_key: tuple[int, int | None] | None = None
         self._playhead_sec: float | None = None
         self._hit_boxes: list[tuple[QRectF, TimelineEntry]] = []
+        self._audio_hit_boxes: list[tuple[QRectF, int]] = []
+        self._selected_audio_clip: int | None = None
+        self._audio_insert_position: float | None = None
+        self._audio_drag_index: int | None = None
+        self._audio_drag_mode = ""
+        self._audio_drag_x = 0.0
+        self._audio_drag_values: tuple[float, float, float] | None = None
+        self._audio_drag_changed = False
         self._lang: str = "it"
-        self.setMinimumHeight(195)
+        self.setMinimumHeight(230)
         self.setMouseTracking(True)
 
     def set_language(self, lang: str) -> None:
         self._lang = lang
         self.update()
 
-    def set_timeline(self, entries: list[TimelineEntry], total_duration: float) -> None:
+    def set_timeline(
+        self,
+        entries: list[TimelineEntry],
+        total_duration: float,
+        audio_clips: list[TimelineAudioClip] | None = None,
+    ) -> None:
         self._entries = entries
+        self._audio_clips = audio_clips or []
         self._total_duration = max(10.0, total_duration)
         needed_w = max(860, int(self._total_duration * self._px_per_sec) + 180)
         self.setMinimumWidth(needed_w)
+        self.update()
+
+    def set_selected_audio_clip(self, clip_index: int | None) -> None:
+        self._selected_audio_clip = clip_index
+        self.update()
+
+    def set_audio_insert_position(self, time_sec: float | None) -> None:
+        self._audio_insert_position = (
+            max(0.0, min(self._total_duration, time_sec)) if time_sec is not None else None
+        )
         self.update()
 
     def set_selected(self, chapter_idx: int, scene_idx: int | None) -> None:
@@ -55,11 +85,11 @@ class TimelineWidget(QWidget):
 
     def zoom_in(self) -> None:
         self._px_per_sec = min(90.0, self._px_per_sec * 1.25)
-        self.set_timeline(self._entries, self._total_duration)
+        self.set_timeline(self._entries, self._total_duration, self._audio_clips)
 
     def zoom_out(self) -> None:
         self._px_per_sec = max(8.0, self._px_per_sec / 1.25)
-        self.set_timeline(self._entries, self._total_duration)
+        self.set_timeline(self._entries, self._total_duration, self._audio_clips)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -78,6 +108,7 @@ class TimelineWidget(QWidget):
             (tr(self._lang, "tl_track_scenes"), 66, 42, QColor("#141822")),
             (tr(self._lang, "tl_track_media"), 112, 34, QColor("#171B26")),
             (tr(self._lang, "tl_track_audio"), 150, 34, QColor("#141822")),
+            ("MUSICA TIMELINE" if self._lang == "it" else "TIMELINE MUSIC", 188, 30, QColor("#171B26")),
         ]
 
         # Draw track lanes & headers
@@ -109,6 +140,7 @@ class TimelineWidget(QWidget):
 
         # Draw timeline blocks
         self._hit_boxes.clear()
+        self._audio_hit_boxes.clear()
         block_font = QFont("Segoe UI", 8)
         painter.setFont(block_font)
 
@@ -186,16 +218,74 @@ class TimelineWidget(QWidget):
                     painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
                     painter.drawText(int(pause_x) + 3, 65, f"⏸ {entry.pause_sec:.1f}s")
 
+        for clip_index, clip in enumerate(self._audio_clips):
+            x = label_w + clip.start_sec * self._px_per_sec
+            width = max(6.0, clip.duration_sec * self._px_per_sec - 2.0)
+            rect = QRectF(x, 189, width, 27)
+            selected = clip_index == self._selected_audio_clip
+            painter.setBrush(QColor("#B77A2E") if selected else QColor("#795020"))
+            painter.setPen(QPen(QColor("#FFE0A6") if selected else QColor("#D09A4E"), 1.5 if selected else 1))
+            painter.drawRoundedRect(rect, 3, 3)
+            volume_height = max(2.0, 21.0 * min(1.0, max(0.0, clip.volume)))
+            painter.fillRect(
+                QRectF(x + 2, 214 - volume_height, max(2.0, width - 4), volume_height),
+                QColor(255, 207, 129, 95),
+            )
+            if width > 42:
+                painter.setPen(QColor("#FFF4DF"))
+                clip_label = f"RIPETI: {Path(clip.path).name}" if clip.loop else Path(clip.path).name
+                painter.drawText(
+                    rect.adjusted(7, 0, -5, 0),
+                    Qt.AlignmentFlag.AlignVCenter,
+                    clip_label,
+                )
+            self._audio_hit_boxes.append((rect, clip_index))
+
+        if self._audio_insert_position is not None:
+            insert_x = label_w + self._audio_insert_position * self._px_per_sec
+            painter.setPen(QPen(QColor("#F2D16B"), 1.5, Qt.PenStyle.DashLine))
+            painter.drawLine(int(insert_x), 188, int(insert_x), 217)
+
         if self._playhead_sec is not None:
             play_x = label_w + self._playhead_sec * self._px_per_sec
             painter.setPen(QPen(QColor("#43E6A8"), 2.5))
-            painter.drawLine(int(play_x), 24, int(play_x), 183)
+            painter.drawLine(int(play_x), 24, int(play_x), 219)
             painter.setBrush(QColor("#43E6A8"))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPolygon([QPoint(int(play_x)-5, 24), QPoint(int(play_x)+5, 24), QPoint(int(play_x), 31)])
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         pos = event.position()
+        if event.button() == Qt.MouseButton.LeftButton:
+            for rect, clip_index in self._audio_hit_boxes:
+                if rect.contains(pos):
+                    self._selected_audio_clip = clip_index
+                    self._audio_drag_index = clip_index
+                    self._audio_drag_x = pos.x()
+                    self._audio_drag_values = (
+                        self._audio_clips[clip_index].start_sec,
+                        self._audio_clips[clip_index].source_start_sec,
+                        self._audio_clips[clip_index].duration_sec,
+                    )
+                    edge_size = min(9.0, rect.width() / 3)
+                    if pos.x() <= rect.left() + edge_size:
+                        self._audio_drag_mode = "left"
+                    elif pos.x() >= rect.right() - edge_size:
+                        self._audio_drag_mode = "right"
+                    else:
+                        self._audio_drag_mode = "move"
+                    self._audio_drag_changed = False
+                    clip_position = max(0.0, (pos.x() - 128) / self._px_per_sec)
+                    self.audioClipSelected.emit(clip_index, clip_position)
+                    self.update()
+                    return
+            if 188 <= pos.y() <= 217:
+                clip_position = max(0.0, min(self._total_duration, (pos.x() - 128) / self._px_per_sec))
+                self._audio_insert_position = clip_position
+                self._selected_audio_clip = None
+                self.audioPositionSelected.emit(clip_position)
+                self.update()
+                return
         for rect, entry in self._hit_boxes:
             if rect.contains(pos):
                 self._selected_key = (entry.chapter_index, entry.scene_index)
@@ -203,3 +293,72 @@ class TimelineWidget(QWidget):
                 self.entrySelected.emit(entry.chapter_index, entry.scene_index)
                 return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            self._audio_drag_index is None
+            or self._audio_drag_values is None
+            or not event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            super().mouseMoveEvent(event)
+            return
+        index = self._audio_drag_index
+        clip = self._audio_clips[index]
+        original_start, original_source_start, original_duration = self._audio_drag_values
+        delta = (event.position().x() - self._audio_drag_x) / self._px_per_sec
+        minimum_duration = 0.25
+        ordered = sorted(
+            (i, other) for i, other in enumerate(self._audio_clips) if i != index
+        )
+        previous_end = max(
+            (other.end_sec for _, other in ordered if other.end_sec <= original_start),
+            default=0.0,
+        )
+        next_start = min(
+            (other.start_sec for _, other in ordered if other.start_sec >= original_start + original_duration),
+            default=self._total_duration,
+        )
+        original_end = original_start + original_duration
+
+        if self._audio_drag_mode == "move":
+            new_start = max(previous_end, min(next_start - original_duration, original_start + delta))
+            clip.start_sec = new_start
+        elif self._audio_drag_mode == "left":
+            lower = (
+                previous_end
+                if clip.loop
+                else max(previous_end, original_start - original_source_start)
+            )
+            new_start = max(lower, min(original_end - minimum_duration, original_start + delta))
+            clip.start_sec = new_start
+            clip.source_start_sec = original_source_start + new_start - original_start
+            if clip.loop and clip.source_duration_sec > 0:
+                clip.source_start_sec %= clip.source_duration_sec
+            clip.duration_sec = original_end - new_start
+        elif self._audio_drag_mode == "right":
+            source_limit = clip.source_duration_sec - original_source_start
+            max_duration = next_start - original_start
+            if not clip.loop:
+                max_duration = min(max_duration, source_limit)
+            new_duration = max(minimum_duration, min(max_duration, original_duration + delta))
+            clip.duration_sec = new_duration
+
+        self._audio_drag_changed = (
+            clip.start_sec != original_start
+            or clip.source_start_sec != original_source_start
+            or clip.duration_sec != original_duration
+        )
+        self.update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._audio_drag_index is not None:
+            index = self._audio_drag_index
+            if self._audio_drag_changed:
+                self.audioClipEdited.emit(index)
+            self._audio_drag_index = None
+            self._audio_drag_values = None
+            self._audio_drag_mode = ""
+            self._audio_drag_changed = False
+            self.update()
+            return
+        super().mouseReleaseEvent(event)

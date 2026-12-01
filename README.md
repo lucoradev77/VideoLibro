@@ -33,7 +33,7 @@ Se ti va di usarlo, migliorarlo o semplicemente curiosare nel codice, sei il ben
   - *Sottotitoli Cinema* (testo stile film ad alta leggibilità)
   - *Pagina Antica* (effetto pergamena calda con font serif)
 - **Voci Neurali TTS (`edge-tts`) + Fallback Offline**: narratore italiano naturale (*Diego*, *Elsa*, *Isabella*, *Giuseppe*) con sincronizzazione automatica della durata delle scene, più supporto offline Windows SAPI5.
-- **Regia Visiva & Audio**: effetto **Ken Burns** su immagini (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`), supporto clip video di sfondo, musica di sottofondo con **volume regolabile** e **Auto-Ducking** automatico.
+- **Regia Visiva & Audio**: effetto **Ken Burns** su immagini (`zoom_in`, `zoom_out`, `pan_left`, `pan_right`), supporto clip video di sfondo, musica di sottofondo con **volume regolabile** e **Auto-Ducking** automatico. Dal pannello **Capitolo & Musica**, il pulsante **Usa in timeline per tutto il capitolo** crea una clip continua; cliccando la corsia vuota puoi inserire altri brani in sequenza. Durata, ripetizione e volume sono regolabili e le clip si possono spostare, tagliare o dividere.
 - **Export MP4 Full HD (H.264 / AAC)**: compatibile con qualsiasi Smart TV, chiavetta USB, Plex o YouTube.
 - **Progetti Salvabili (`.vlibro`)**: salva l'intera timeline e riapri il progetto quando vuoi.
 

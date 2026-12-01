@@ -16,7 +16,7 @@ from typing import Callable
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from .models import Chapter, KenBurnsMode, SceneBlock, TimelineEntry, VideoBookProject
+from .models import Chapter, KenBurnsMode, SceneBlock, TimelineAudioClip, TimelineEntry, VideoBookProject
 from .tts_engine import synthesize_scene_tts
 
 ProgressCallback = Callable[[int, str], None]
@@ -31,6 +31,79 @@ def write_export_log(log_path: Path, message: str) -> None:
 
 def _fmt_log_bytes(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _append_timeline_audio_inputs(
+    clips: list[TimelineAudioClip],
+    timeline_start: float,
+    segment_duration: float,
+    args: list[str],
+    filters: list[str],
+    next_input: int,
+    label_prefix: str,
+    duck_speech_duration: float | None = None,
+    ducking_factor: float = 0.35,
+) -> tuple[int, list[str]]:
+    """Add the portions of placed audio clips that overlap one rendered segment."""
+    segment_end = timeline_start + segment_duration
+    labels: list[str] = []
+    for clip_index, clip in enumerate(clips):
+        if not clip.path:
+            raise ValueError("A timeline audio clip has no source file.")
+        if not Path(clip.path).is_file():
+            raise FileNotFoundError(f"Timeline audio file not found: {clip.path}")
+        overlap_start = max(timeline_start, clip.start_sec)
+        overlap_end = min(segment_end, clip.end_sec)
+        if overlap_end <= overlap_start:
+            continue
+        overlap_duration = overlap_end - overlap_start
+        source_start = clip.source_start_sec + overlap_start - clip.start_sec
+        if clip.loop and clip.source_duration_sec > 0:
+            source_start %= clip.source_duration_sec
+        delay_ms = round((overlap_start - timeline_start) * 1000)
+        label = f"{label_prefix}{clip_index}"
+        if clip.loop:
+            args.extend(["-stream_loop", "-1"])
+        args.extend(["-ss", f"{source_start:.3f}", "-t", f"{overlap_duration:.3f}", "-i", clip.path])
+        filters.append(
+            f"[{next_input}:a]atrim=duration={overlap_duration:.3f},"
+            f"volume={max(0.0, min(1.0, clip.volume)):.3f},"
+            f"adelay={delay_ms}|{delay_ms},apad=whole_dur={segment_duration:.3f},"
+            f"atrim=duration={segment_duration:.3f},"
+            + f"anull[{label}]"
+        )
+        if duck_speech_duration is not None:
+            filters.append(
+                _timeline_duck_filter(
+                    label, clip, timeline_start, segment_duration,
+                    duck_speech_duration, ducking_factor,
+                )
+            )
+            labels.append(f"[{label}_duck]")
+        else:
+            labels.append(f"[{label}]")
+        next_input += 1
+    return next_input, labels
+
+
+def _timeline_duck_filter(label: str, clip: TimelineAudioClip, timeline_start: float,
+                          duration: float, speech_duration: float, factor: float) -> str:
+    """Apply narration ducking to a timeline music segment, in local segment time."""
+    volume = max(0.0, min(1.0, clip.volume))
+    factor = max(0.0, min(1.0, factor))
+    local_speech_start = max(0.0, clip.start_sec - timeline_start)
+    local_speech_end = min(duration, local_speech_start + speech_duration)
+    duck_start = max(local_speech_start, local_speech_end - 0.55)
+    duck_end = min(duration, local_speech_end + 0.35)
+    fade_duration = max(0.01, duck_end - duck_start)
+    start_volume = volume
+    duck_volume = volume * factor
+    return (
+        f"[{label}]volume='if(lt(t,{duck_start:.3f}),{start_volume:.4f},"
+        f"if(lt(t,{duck_end:.3f}),{start_volume:.4f}-"
+        f"({start_volume-duck_volume:.4f})*(t-{duck_start:.3f})/{fade_duration:.3f},"
+        f"{duck_volume:.4f}))':eval=frame,atrim=duration={duration:.3f}[{label}_duck]"
+    )
 
 
 class ExportCancelledError(Exception):
@@ -823,8 +896,27 @@ def export_project_to_mp4(
                 if len(bg_paths) != 2:
                     next_in += 1
 
-            if len(a_inputs) == 2:
-                a_filters.append("[tts][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
+            next_in, timeline_audio_inputs = _append_timeline_audio_inputs(
+                project.audio_clips,
+                entry.start_sec,
+                dur,
+                args,
+                a_filters,
+                next_in,
+                f"timeline_{idx}_",
+                duck_speech_duration=(
+                    max(0.01, min(dur, entry.narration_duration_sec or dur))
+                    if tts_path and project.settings.auto_ducking and entry.kind == "scene"
+                    else None
+                ),
+                ducking_factor=project.settings.ducking_factor,
+            )
+            a_inputs.extend(timeline_audio_inputs)
+
+            if len(a_inputs) > 1:
+                a_filters.append(
+                    f"{''.join(a_inputs)}amix=inputs={len(a_inputs)}:duration=first:normalize=0[aout]"
+                )
             elif len(a_inputs) == 1:
                 a_filters.append(f"{a_inputs[0]}anull[aout]")
             else:
@@ -1032,9 +1124,27 @@ def export_project_to_mp3(
                 labels.append("[bgm]")
                 if len(bg_paths) != 2:
                     next_input += 1
+            next_input, timeline_audio_inputs = _append_timeline_audio_inputs(
+                project.audio_clips,
+                entry.start_sec,
+                duration,
+                args,
+                filters,
+                next_input,
+                f"timeline_audio_{index}_",
+                duck_speech_duration=(
+                    max(0.01, min(duration, entry.narration_duration_sec or duration))
+                    if has_tts and project.settings.auto_ducking
+                    else None
+                ),
+                ducking_factor=project.settings.ducking_factor,
+            )
+            labels.extend(timeline_audio_inputs)
             segment = tmp_dir / f"audio_{index:04d}.mp3"
-            if len(labels) == 2:
-                filters.append("[tts][bgm]amix=inputs=2:duration=first:normalize=0[aout]")
+            if len(labels) > 1:
+                filters.append(
+                    f"{''.join(labels)}amix=inputs={len(labels)}:duration=first:normalize=0[aout]"
+                )
                 audio_map = "[aout]"
             elif labels:
                 filters.append(f"{labels[0]}anull[aout]")

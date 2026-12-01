@@ -52,13 +52,14 @@ from PySide6.QtWidgets import (
 from ..i18n import tr
 from .. import __version__
 from ..importer import import_manuscript_file, split_text_into_scenes
-from ..models import Chapter, SceneBlock, TimelineEntry, VideoBookProject
+from ..models import Chapter, SceneBlock, TimelineAudioClip, TimelineEntry, VideoBookProject
 from ..renderer import ExportCancelledError, export_project_to_mp4, render_preview_frame, write_export_log
 from ..sample_generator import build_demo_project
 from ..tts_engine import (
     ITALIAN_VOICES,
     default_models_dir,
     download_kokoro_models,
+    get_audio_duration,
     kokoro_models_present,
     normalize_tts_text,
     synthesize_scene_tts,
@@ -357,6 +358,9 @@ class MainWindow(QMainWindow):
         self._lang: str = str(self._settings_store.value("ui_language", "it"))
         self._sel_chapter: int = 0
         self._sel_scene: int | None = None
+        self._selected_audio_clip: int | None = None
+        self._timeline_audio_split_position = 0.0
+        self._timeline_audio_insert_position: float | None = None
         self._multi_select_mode = False
         self._updating_ui: bool = False
         self._worker: QThread | None = None
@@ -380,6 +384,15 @@ class MainWindow(QMainWindow):
         self._scene_bgm_out = QAudioOutput(self)
         self._scene_bgm_player = QMediaPlayer(self)
         self._scene_bgm_player.setAudioOutput(self._scene_bgm_out)
+        self._timeline_music_out = QAudioOutput(self)
+        self._timeline_music_player = QMediaPlayer(self)
+        self._timeline_music_player.setAudioOutput(self._timeline_music_out)
+        self._timeline_music_player.mediaStatusChanged.connect(self._on_timeline_music_media_status_changed)
+        self._timeline_duck_timer = QTimer(self)
+        self._timeline_duck_timer.setInterval(50)
+        self._timeline_duck_timer.timeout.connect(self._update_timeline_music_ducking)
+        self._active_timeline_music_clip_id: str | None = None
+        self._pending_timeline_music_position: int | None = None
 
         self._test_timer = QTimer(self)
         self._test_timer.setSingleShot(True)
@@ -1074,6 +1087,13 @@ class MainWindow(QMainWindow):
         vol_row.addWidget(self.sld_ch_vol)
         vol_row.addWidget(self.lbl_ch_vol)
         tc_form.addRow("Volume Sottofondo:", vol_row)
+        self.btn_ch_audio_timeline = QPushButton("Usa in timeline per tutto il capitolo")
+        self.btn_ch_audio_timeline.setToolTip(
+            "Crea una clip continua che copre copertina e scene del capitolo; "
+            "la musica del capitolo e gli audio delle scene vengono disattivati per evitare doppioni."
+        )
+        self.btn_ch_audio_timeline.clicked.connect(self.apply_chapter_audio_to_timeline)
+        tc_form.addRow("", self.btn_ch_audio_timeline)
 
         self.right_tabs.addTab(tab_ch, "Capitolo & Musica")
 
@@ -1155,12 +1175,56 @@ class MainWindow(QMainWindow):
         bot_lay = QVBoxLayout(self.bottom_box)
         tl_tools = QHBoxLayout()
         self.lbl_total_dur = QLabel("Durata Totale: 00:00")
+        self.btn_add_timeline_audio = QPushButton("＋ Musica in timeline")
+        self.btn_add_timeline_audio.setToolTip(
+            "Aggiunge una clip nel punto selezionato sulla corsia musica. Fai clic su uno spazio vuoto "
+            "per scegliere il punto; dopo l'aggiunta puoi accodare altri brani."
+        )
+        self.btn_add_timeline_audio.clicked.connect(self.add_timeline_audio_clip)
+        self.btn_remove_timeline_audio = QPushButton("Rimuovi clip")
+        self.btn_remove_timeline_audio.setEnabled(False)
+        self.btn_remove_timeline_audio.clicked.connect(self.remove_timeline_audio_clip)
+        self.btn_split_timeline_audio = QPushButton("Dividi clip")
+        self.btn_split_timeline_audio.setEnabled(False)
+        self.btn_split_timeline_audio.setToolTip(
+            "Dividi la clip nel punto in cui hai fatto clic; poi puoi rimuovere o regolare una delle due parti."
+        )
+        self.btn_split_timeline_audio.clicked.connect(self.split_timeline_audio_clip)
+        self.sld_timeline_audio_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sld_timeline_audio_volume.setRange(0, 100)
+        self.sld_timeline_audio_volume.setFixedWidth(100)
+        self.sld_timeline_audio_volume.setEnabled(False)
+        self.sld_timeline_audio_volume.valueChanged.connect(self._on_timeline_audio_volume_changed)
+        self.lbl_timeline_audio_volume = QLabel("Volume")
+        self.lbl_timeline_audio_volume_value = QLabel("35%")
+        self.lbl_timeline_audio_duration = QLabel("Durata")
+        self.spin_timeline_audio_duration = QDoubleSpinBox()
+        self.spin_timeline_audio_duration.setRange(0.25, 36000.0)
+        self.spin_timeline_audio_duration.setDecimals(2)
+        self.spin_timeline_audio_duration.setSingleStep(0.5)
+        self.spin_timeline_audio_duration.setSuffix(" s")
+        self.spin_timeline_audio_duration.setFixedWidth(90)
+        self.spin_timeline_audio_duration.setEnabled(False)
+        self.spin_timeline_audio_duration.valueChanged.connect(self._on_timeline_audio_duration_changed)
+        self.chk_timeline_audio_loop = QCheckBox("Ripeti")
+        self.chk_timeline_audio_loop.setToolTip("Ripete la sorgente audio fino alla fine della clip.")
+        self.chk_timeline_audio_loop.setEnabled(False)
+        self.chk_timeline_audio_loop.toggled.connect(self._on_timeline_audio_loop_toggled)
         b_zin = QPushButton("🔍 +")
         b_zin.clicked.connect(lambda: self.timeline.zoom_in())
         b_zout = QPushButton("🔍 -")
         b_zout.clicked.connect(lambda: self.timeline.zoom_out())
         tl_tools.addWidget(self.lbl_total_dur)
         tl_tools.addStretch()
+        tl_tools.addWidget(self.btn_add_timeline_audio)
+        tl_tools.addWidget(self.btn_split_timeline_audio)
+        tl_tools.addWidget(self.btn_remove_timeline_audio)
+        tl_tools.addWidget(self.lbl_timeline_audio_duration)
+        tl_tools.addWidget(self.spin_timeline_audio_duration)
+        tl_tools.addWidget(self.chk_timeline_audio_loop)
+        tl_tools.addWidget(self.lbl_timeline_audio_volume)
+        tl_tools.addWidget(self.sld_timeline_audio_volume)
+        tl_tools.addWidget(self.lbl_timeline_audio_volume_value)
         tl_tools.addWidget(b_zout)
         tl_tools.addWidget(b_zin)
         bot_lay.addLayout(tl_tools)
@@ -1169,6 +1233,9 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         self.timeline = TimelineWidget()
         self.timeline.entrySelected.connect(self._on_timeline_selected)
+        self.timeline.audioClipSelected.connect(self._on_timeline_audio_clip_selected)
+        self.timeline.audioClipEdited.connect(self._on_timeline_audio_clip_edited)
+        self.timeline.audioPositionSelected.connect(self._on_timeline_audio_position_selected)
         scroll.setWidget(self.timeline)
         bot_lay.addWidget(scroll)
 
@@ -1194,6 +1261,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_all(self) -> None:
         self._updating_ui = True
+        self._timeline_audio_insert_position = None
         self.chk_scene_audio_ducking.blockSignals(True)
         self.sld_scene_audio_vol.blockSignals(True)
         self.chk_karaoke.blockSignals(True)
@@ -1247,8 +1315,15 @@ class MainWindow(QMainWindow):
     def _refresh_timeline_and_preview(self) -> None:
         entries = self.project.compute_timeline()
         total = self.project.total_duration()
-        self.timeline.set_timeline(entries, total)
+        if self._selected_audio_clip is not None and not (
+            0 <= self._selected_audio_clip < len(self.project.audio_clips)
+        ):
+            self._selected_audio_clip = None
+        self.timeline.set_timeline(entries, total, self.project.audio_clips)
         self.timeline.set_selected(self._sel_chapter, self._sel_scene)
+        self.timeline.set_selected_audio_clip(self._selected_audio_clip)
+        self.timeline.set_audio_insert_position(self._timeline_audio_insert_position)
+        self._update_timeline_audio_controls()
         if self._is_testing:
             self._refresh_playhead()
 
@@ -1271,6 +1346,203 @@ class MainWindow(QMainWindow):
             Qt.TransformationMode.SmoothTransformation,
         )
         self.preview_label.setPixmap(pix)
+
+    def _timeline_audio_max_duration(self, clip_index: int, loop: bool | None = None) -> float:
+        clip = self.project.audio_clips[clip_index]
+        project_end = self.project.total_duration()
+        next_clip_start = min(
+            (
+                other.start_sec
+                for index, other in enumerate(self.project.audio_clips)
+                if index != clip_index and other.start_sec >= clip.end_sec
+            ),
+            default=project_end,
+        )
+        maximum = min(project_end - clip.start_sec, next_clip_start - clip.start_sec)
+        if not (clip.loop if loop is None else loop):
+            maximum = min(maximum, clip.source_duration_sec - clip.source_start_sec)
+        return max(0.25, maximum)
+
+    def _update_timeline_audio_controls(self) -> None:
+        clip_index = self._selected_audio_clip
+        has_selection = clip_index is not None and 0 <= clip_index < len(self.project.audio_clips)
+        self.btn_remove_timeline_audio.setEnabled(has_selection)
+        self.btn_split_timeline_audio.setEnabled(has_selection)
+        self.sld_timeline_audio_volume.blockSignals(True)
+        self.spin_timeline_audio_duration.blockSignals(True)
+        self.chk_timeline_audio_loop.blockSignals(True)
+        self.sld_timeline_audio_volume.setEnabled(has_selection)
+        self.spin_timeline_audio_duration.setEnabled(has_selection)
+        self.chk_timeline_audio_loop.setEnabled(has_selection)
+        if clip_index is not None and 0 <= clip_index < len(self.project.audio_clips):
+            clip = self.project.audio_clips[clip_index]
+            self.sld_timeline_audio_volume.setValue(round(clip.volume * 100))
+            self.lbl_timeline_audio_volume_value.setText(f"{round(clip.volume * 100)}%")
+            self.spin_timeline_audio_duration.setRange(0.25, max(0.25, self._timeline_audio_max_duration(clip_index)))
+            self.spin_timeline_audio_duration.setValue(clip.duration_sec)
+            self.chk_timeline_audio_loop.setChecked(clip.loop)
+        self.sld_timeline_audio_volume.blockSignals(False)
+        self.spin_timeline_audio_duration.blockSignals(False)
+        self.chk_timeline_audio_loop.blockSignals(False)
+
+    def add_timeline_audio_clip(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Aggiungi musica alla timeline",
+            str(self.workspace_dir),
+            "Audio (*.mp3 *.wav *.ogg *.m4a *.aac *.flac)",
+        )
+        if not path:
+            return
+        source_duration = get_audio_duration(path)
+        if source_duration <= 0:
+            QMessageBox.warning(
+                self,
+                "Audio non leggibile",
+                "Non riesco a determinare la durata del file audio selezionato.",
+            )
+            return
+        project_duration = self.project.total_duration()
+        if project_duration <= 0:
+            QMessageBox.warning(self, "Timeline vuota", "Aggiungi prima un capitolo o una scena al progetto.")
+            return
+
+        selected_entry = next(
+            (
+                entry
+                for entry in self.project.compute_timeline()
+                if entry.chapter_index == self._sel_chapter
+                and entry.scene_index == self._sel_scene
+            ),
+            None,
+        )
+        selected_start = (
+            self._timeline_audio_insert_position
+            if self._timeline_audio_insert_position is not None
+            else selected_entry.start_sec if selected_entry else 0.0
+        )
+        start = max(0.0, selected_start)
+        next_clip_start = project_duration
+        for existing in sorted(self.project.audio_clips, key=lambda clip: clip.start_sec):
+            if existing.end_sec <= start:
+                continue
+            if existing.start_sec >= start:
+                next_clip_start = existing.start_sec
+                break
+            start = existing.end_sec
+        if start >= project_duration or next_clip_start <= start:
+            QMessageBox.information(
+                self,
+                "Nessuno spazio libero",
+                "Non c'è spazio libero dal punto selezionato. Scegli un altro punto o sposta una clip esistente.",
+            )
+            return
+        duration = min(source_duration, project_duration - start, next_clip_start - start)
+        if duration < 0.25:
+            QMessageBox.warning(self, "Clip troppo breve", "La durata disponibile nella timeline è inferiore a 0,25 secondi.")
+            return
+
+        self.project.audio_clips.append(
+            TimelineAudioClip(
+                path=path,
+                start_sec=start,
+                duration_sec=duration,
+                source_duration_sec=source_duration,
+            )
+        )
+        self._selected_audio_clip = len(self.project.audio_clips) - 1
+        self._timeline_audio_insert_position = start + duration
+        self._refresh_timeline_and_preview()
+        self.lbl_status.setText(
+            f"Clip audio aggiunta da {start:.1f}s per {duration:.1f}s. Trascina i bordi per tagliarla."
+        )
+
+    def remove_timeline_audio_clip(self) -> None:
+        if self._selected_audio_clip is None:
+            return
+        del self.project.audio_clips[self._selected_audio_clip]
+        self._selected_audio_clip = None
+        self._refresh_timeline_and_preview()
+        self._refresh_timeline_music()
+
+    def split_timeline_audio_clip(self) -> None:
+        if self._selected_audio_clip is None:
+            return
+        clip = self.project.audio_clips[self._selected_audio_clip]
+        right_clip = clip.split_at(self._timeline_audio_split_position)
+        if right_clip is None:
+            QMessageBox.information(
+                self,
+                "Punto di taglio non valido",
+                "Fai clic all'interno della clip, lasciando almeno 0,25 secondi da entrambi i bordi.",
+            )
+            return
+        self.project.audio_clips.insert(self._selected_audio_clip + 1, right_clip)
+        self._selected_audio_clip += 1
+        self._timeline_audio_insert_position = right_clip.end_sec
+        self._refresh_timeline_and_preview()
+        self._refresh_timeline_music()
+
+    def _on_timeline_audio_clip_selected(self, clip_index: int, position_sec: float) -> None:
+        if not 0 <= clip_index < len(self.project.audio_clips):
+            return
+        self._selected_audio_clip = clip_index
+        self._timeline_audio_split_position = position_sec
+        self._timeline_audio_insert_position = position_sec
+        self.timeline.set_selected_audio_clip(clip_index)
+        self.timeline.set_audio_insert_position(position_sec)
+        self._update_timeline_audio_controls()
+        self._refresh_timeline_and_preview()
+
+    def _on_timeline_audio_position_selected(self, position_sec: float) -> None:
+        self._timeline_audio_insert_position = position_sec
+        self._selected_audio_clip = None
+        self.timeline.set_selected_audio_clip(None)
+        self.timeline.set_audio_insert_position(position_sec)
+        self._update_timeline_audio_controls()
+
+    def _on_timeline_audio_clip_edited(self, clip_index: int) -> None:
+        if not 0 <= clip_index < len(self.project.audio_clips):
+            return
+        self._selected_audio_clip = clip_index
+        self._timeline_audio_insert_position = self.project.audio_clips[clip_index].end_sec
+        self._active_timeline_music_clip_id = None
+        self._refresh_timeline_and_preview()
+        self._refresh_timeline_music()
+
+    def _on_timeline_audio_volume_changed(self, value: int) -> None:
+        self.lbl_timeline_audio_volume_value.setText(f"{value}%")
+        if self._selected_audio_clip is None:
+            return
+        clip = self.project.audio_clips[self._selected_audio_clip]
+        clip.volume = value / 100.0
+        self.timeline.update()
+        self._refresh_timeline_music()
+
+    def _on_timeline_audio_duration_changed(self, value: float) -> None:
+        if self._selected_audio_clip is None:
+            return
+        clip = self.project.audio_clips[self._selected_audio_clip]
+        clip.duration_sec = value
+        self._timeline_audio_insert_position = clip.end_sec
+        self.timeline.update()
+        self.timeline.set_audio_insert_position(self._timeline_audio_insert_position)
+        self._refresh_timeline_music()
+
+    def _on_timeline_audio_loop_toggled(self, enabled: bool) -> None:
+        if self._selected_audio_clip is None:
+            return
+        clip = self.project.audio_clips[self._selected_audio_clip]
+        clip.loop = enabled
+        if not enabled:
+            clip.duration_sec = min(
+                clip.duration_sec,
+                self._timeline_audio_max_duration(self._selected_audio_clip, loop=False),
+            )
+        self._timeline_audio_insert_position = clip.end_sec
+        self._active_timeline_music_clip_id = None
+        self._refresh_timeline_and_preview()
+        self._refresh_timeline_music()
 
     def _refresh_active_test_audio(self) -> None:
         if not self._is_testing:
@@ -1365,6 +1637,7 @@ class MainWindow(QMainWindow):
         data = items[0].data(0, Qt.ItemDataRole.UserRole)
         if data:
             self._sel_chapter, self._sel_scene = data
+            self._timeline_audio_insert_position = None
             self._populate_inspector()
             self._refresh_timeline_and_preview()
 
@@ -1452,6 +1725,7 @@ class MainWindow(QMainWindow):
         self._select_tree_item()
 
     def _on_timeline_selected(self, ch_idx: int, sc_idx: object) -> None:
+        self._timeline_audio_insert_position = None
         if self._is_testing:
             target_index = next(
                 (
@@ -1582,6 +1856,7 @@ class MainWindow(QMainWindow):
     def _refresh_preview_motion(self) -> None:
         if self._is_testing:
             self._refresh_playhead()
+        self._refresh_timeline_music()
         if self._sel_scene is None or not self.project.chapters:
             return
         entry = next((e for e in self.project.compute_timeline()
@@ -2129,6 +2404,94 @@ class MainWindow(QMainWindow):
         self._refresh_timeline_and_preview()
         self._refresh_active_test_audio()
 
+    def apply_chapter_audio_to_timeline(self) -> None:
+        if not 0 <= self._sel_chapter < len(self.project.chapters):
+            return
+        chapter = self.project.chapters[self._sel_chapter]
+        if chapter.bg_audio_path:
+            audio_path = chapter.bg_audio_path
+            volume = chapter.bg_audio_volume
+        elif chapter.bg_audio_enabled:
+            audio_path = self.project.settings.global_bg_audio_path
+            volume = self.project.settings.global_bg_audio_volume
+        else:
+            audio_path = ""
+            volume = chapter.bg_audio_volume
+        if not audio_path:
+            QMessageBox.information(
+                self,
+                "Musica non impostata",
+                "Scegli prima un file in 'Musica Sottofondo' oppure abilita la musica globale.",
+            )
+            return
+        if not Path(audio_path).is_file():
+            QMessageBox.warning(
+                self,
+                "File audio non trovato",
+                f"Non trovo il file audio selezionato:\n{audio_path}",
+            )
+            return
+
+        entries = [
+            entry for entry in self.project.compute_timeline()
+            if entry.chapter_index == self._sel_chapter
+        ]
+        if not entries:
+            QMessageBox.information(self, "Capitolo vuoto", "Il capitolo non contiene elementi da coprire.")
+            return
+        chapter_start = min(entry.start_sec for entry in entries)
+        chapter_end = max(entry.end_sec for entry in entries)
+        if any(
+            clip.start_sec < chapter_end and clip.end_sec > chapter_start
+            for clip in self.project.audio_clips
+        ):
+            QMessageBox.information(
+                self,
+                "Timeline già occupata",
+                "Una o più clip musicali occupano già questo capitolo. Rimuovile o spostale prima di applicare la musica.",
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Musica per tutto il capitolo",
+            "La musica coprirà la copertina e tutte le scene del capitolo, ripetendosi se necessario. "
+            "Per evitare doppioni, verranno disattivati la musica del capitolo e gli audio personalizzati delle scene. Continuare?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        source_duration = get_audio_duration(audio_path)
+        if source_duration <= 0:
+            QMessageBox.warning(self, "Audio non leggibile", "Non riesco a determinare la durata del file audio.")
+            return
+        self.project.audio_clips.append(
+            TimelineAudioClip(
+                path=audio_path,
+                start_sec=chapter_start,
+                duration_sec=chapter_end - chapter_start,
+                source_duration_sec=source_duration,
+                volume=volume,
+                loop=True,
+            )
+        )
+        chapter.bg_audio_path = ""
+        chapter.bg_audio_enabled = False
+        for scene in chapter.scenes:
+            scene.bg_audio_path = ""
+            scene.bg_audio_enabled = False
+
+        self._selected_audio_clip = len(self.project.audio_clips) - 1
+        self._timeline_audio_insert_position = chapter_end
+        self._refresh_timeline_and_preview()
+        self._populate_inspector()
+        self._refresh_active_test_audio()
+        self.lbl_status.setText(
+            f"Musica applicata a tutto il capitolo '{chapter.title}' ({chapter_start:.1f}–{chapter_end:.1f}s)."
+        )
+
     def preview_scene_tts(self) -> None:
         if self._sel_scene is None:
             return
@@ -2639,6 +3002,9 @@ class MainWindow(QMainWindow):
         self._player.stop()
         self._bgm_player.stop()
         self._scene_bgm_player.stop()
+        self._timeline_music_player.stop()
+        self._active_timeline_music_clip_id = None
+        self._pending_timeline_music_position = None
         self.btn_test_play.setEnabled(True)
         self.btn_test_pause.setEnabled(False)
         self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")
@@ -2666,7 +3032,7 @@ class MainWindow(QMainWindow):
             self.stop_full_preview()
             self.lbl_status.setText("Anteprima completa terminata.")
             return
-        self._play_test_entry(next_idx)
+        self._play_test_entry(next_idx, continue_timeline_music=True)
 
     def _background_audio_tracks(self, entry: TimelineEntry) -> list[tuple[str, float]]:
         paths = entry.bg_audio_path.split("\0", 1) if entry.bg_audio_path else []
@@ -2699,11 +3065,13 @@ class MainWindow(QMainWindow):
             if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
                 player.play()
 
-    def _play_test_entry(self, idx: int) -> None:
+    def _play_test_entry(self, idx: int, continue_timeline_music: bool = False) -> None:
         if not self._is_testing or idx >= len(self._test_entries):
             return
         # Cancel any previous segment deadline before replacing its media.
         self._test_timer.stop()
+        if not continue_timeline_music:
+            self._active_timeline_music_clip_id = None
         self._test_index = idx
         self._test_paused = False
         entry = self._test_entries[idx]
@@ -2742,10 +3110,135 @@ class MainWindow(QMainWindow):
 
         self.lbl_status.setText(f"▶ Test Live ({idx + 1}/{len(self._test_entries)}): {entry.label}")
         self._test_timer.start(max(1200, int(dur_sec * 1000)))
+        self._refresh_timeline_music()
+
+    def _refresh_timeline_music(self) -> None:
+        if self._is_testing and 0 <= self._test_index < len(self._test_entries):
+            entry = self._test_entries[self._test_index]
+            if self._test_paused:
+                elapsed = self._paused_entry_elapsed
+            elif self._test_timer.isActive():
+                elapsed = entry.duration_sec - max(0, self._test_timer.remainingTime()) / 1000.0
+            else:
+                elapsed = 0.0
+            timeline_position = entry.start_sec + max(0.0, elapsed)
+        elif self._is_listening_scene:
+            entry = next(
+                (
+                    current
+                    for current in self.project.compute_timeline()
+                    if current.chapter_index == self._sel_chapter
+                    and current.scene_index == self._sel_scene
+                ),
+                None,
+            )
+            if entry is None:
+                return
+            timeline_position = entry.start_sec + self._player.position() / 1000.0
+        else:
+            self._timeline_duck_timer.stop()
+            return
+
+        clip = next(
+            (
+                current
+                for current in sorted(self.project.audio_clips, key=lambda item: item.start_sec)
+                if current.start_sec <= timeline_position < current.end_sec
+                and Path(current.path).is_file()
+            ),
+            None,
+        )
+        if clip is None:
+            self._timeline_music_player.stop()
+            self._active_timeline_music_clip_id = None
+            self._pending_timeline_music_position = None
+            self._timeline_duck_timer.stop()
+            return
+
+        if self._active_timeline_music_clip_id != clip.id:
+            self._timeline_music_out.setVolume(max(0.0, min(1.0, clip.volume)))
+            self._timeline_duck_timer.start()
+        self._timeline_duck_timer.start()
+        if self._active_timeline_music_clip_id == clip.id:
+            return
+        self._timeline_music_player.stop()
+        self._timeline_music_player.setSource(QUrl.fromLocalFile(clip.path))
+        self._timeline_music_player.setLoops(
+            QMediaPlayer.Loops.Infinite if clip.loop else QMediaPlayer.Loops.Once
+        )
+        source_position = clip.source_start_sec + timeline_position - clip.start_sec
+        self._pending_timeline_music_position = max(0, int(source_position * 1000))
+        self._active_timeline_music_clip_id = clip.id
+
+    def _on_timeline_music_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if (
+            status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia)
+            and self._pending_timeline_music_position is not None
+        ):
+            self._timeline_music_player.setPosition(self._pending_timeline_music_position)
+            self._pending_timeline_music_position = None
+            self._timeline_music_player.play()
+
+    def _update_timeline_music_ducking(self) -> None:
+        """Follow narration timing while timeline music is active in preview."""
+        if self._test_paused:
+            return
+        if self._is_testing and 0 <= self._test_index < len(self._test_entries):
+            entry = self._test_entries[self._test_index]
+            elapsed = max(
+                0.0,
+                entry.duration_sec - max(0, self._test_timer.remainingTime()) / 1000.0,
+            ) if self._test_timer.isActive() else 0.0
+            timeline_position = entry.start_sec + elapsed
+        elif self._is_listening_scene:
+            entry = next(
+                (current for current in self.project.compute_timeline()
+                 if current.chapter_index == self._sel_chapter and current.scene_index == self._sel_scene),
+                None,
+            )
+            if entry is None:
+                return
+            timeline_position = entry.start_sec + self._player.position() / 1000.0
+        else:
+            self._timeline_duck_timer.stop()
+            return
+
+        entry = next(
+            (current for current in self.project.compute_timeline()
+             if current.start_sec <= timeline_position < current.end_sec),
+            None,
+        )
+        factor = max(0.0, min(1.0, self.project.settings.ducking_factor))
+        speaking = bool(
+            entry and entry.kind == "scene" and entry.has_tts
+            and timeline_position < entry.start_sec + entry.narration_duration_sec
+        )
+        clip = next(
+            (current for current in self.project.audio_clips
+             if current.start_sec <= timeline_position < current.end_sec
+             and Path(current.path).is_file()),
+            None,
+        )
+        if clip is not None and self._active_timeline_music_clip_id == clip.id:
+            target = clip.volume * factor if speaking and self.project.settings.auto_ducking else clip.volume
+            self._timeline_music_out.setVolume(max(0.0, min(1.0, target)))
+        if entry:
+            for index, (_, output) in enumerate((
+                (self._bgm_player, self._bgm_out),
+                (self._scene_bgm_player, self._scene_bgm_out),
+            )):
+                tracks = self._background_audio_tracks(entry)
+                if index < len(tracks):
+                    volume = tracks[index][1]
+                    ducked_volume = volume * factor if speaking and self.project.settings.auto_ducking else volume
+                    output.setVolume(max(0.0, min(1.0, ducked_volume)))
 
     def _start_scene_audio_ducking(self, entry) -> None:
         start_volume = max(0.0, min(1.0, entry.bg_audio_volume))
         duck_volume = start_volume * max(0.0, min(1.0, self.project.settings.ducking_factor))
+        if self._timeline_music_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._timeline_duck_timer.start()
+            return
         duration_ms = max(0, int(entry.narration_duration_sec * 1000))
         start_ms = max(0, duration_ms - 550)
         end_ms = min(int(entry.duration_sec * 1000), duration_ms + 350)
@@ -2766,6 +3259,8 @@ class MainWindow(QMainWindow):
                 self._player.pause()
                 self._bgm_player.pause()
                 self._scene_bgm_player.pause()
+                self._timeline_music_player.pause()
+                self._timeline_duck_timer.stop()
                 self._karaoke_timer.stop()
                 self.btn_test_pause.setText("▶ Riprendi" if self._lang == "it" else "▶ Resume")
             else:
@@ -2774,6 +3269,10 @@ class MainWindow(QMainWindow):
                     self._bgm_player.play()
                 if self._scene_bgm_player.source().isValid():
                     self._scene_bgm_player.play()
+                if self._timeline_music_player.source().isValid():
+                    self._timeline_music_player.play()
+                if self._timeline_music_player.source().isValid():
+                    self._timeline_duck_timer.start()
                 self._karaoke_timer.start()
                 self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")
             return
@@ -2787,6 +3286,7 @@ class MainWindow(QMainWindow):
             self._player.pause()
             self._bgm_player.pause()
             self._scene_bgm_player.pause()
+            self._timeline_music_player.pause()
             self._test_paused = True
             self.btn_test_pause.setText("▶ Riprendi" if self._lang == "it" else "▶ Resume")
         else:
@@ -2798,4 +3298,6 @@ class MainWindow(QMainWindow):
                 self._bgm_player.play()
             if self._scene_bgm_player.source().isValid():
                 self._scene_bgm_player.play()
+            if self._timeline_music_player.source().isValid():
+                self._timeline_music_player.play()
             self.btn_test_pause.setText("⏸ Pausa" if self._lang == "it" else "⏸ Pause")

@@ -135,6 +135,40 @@ class TimelineEntry:
 
 
 @dataclass
+class TimelineAudioClip:
+    """A trimmed background-audio clip placed on the project timeline."""
+
+    path: str
+    start_sec: float
+    duration_sec: float
+    source_duration_sec: float
+    source_start_sec: float = 0.0
+    volume: float = 0.35
+    id: str = field(default_factory=_new_id)
+    loop: bool = False
+
+    @property
+    def end_sec(self) -> float:
+        return self.start_sec + self.duration_sec
+
+    def split_at(self, position_sec: float) -> "TimelineAudioClip | None":
+        """Split this clip at a timeline position and return the new right-hand clip."""
+        if not self.start_sec + 0.25 <= position_sec <= self.end_sec - 0.25:
+            return None
+        right_clip = TimelineAudioClip(
+            path=self.path,
+            start_sec=position_sec,
+            duration_sec=self.end_sec - position_sec,
+            source_duration_sec=self.source_duration_sec,
+            source_start_sec=self.source_start_sec + position_sec - self.start_sec,
+            volume=self.volume,
+            loop=self.loop,
+        )
+        self.duration_sec = position_sec - self.start_sec
+        return right_clip
+
+
+@dataclass
 class VideoBookProject:
     """Root project container with JSON serialization and timeline calculation."""
 
@@ -143,6 +177,7 @@ class VideoBookProject:
     source_file: str = ""
     settings: ProjectSettings = field(default_factory=ProjectSettings)
     chapters: list[Chapter] = field(default_factory=list)
+    audio_clips: list[TimelineAudioClip] = field(default_factory=list)
 
     def compute_timeline(self) -> list[TimelineEntry]:
         """Compute sequential timeline entries across all chapters and scenes."""
@@ -299,27 +334,78 @@ class VideoBookProject:
                 sc.tts_audio_path = self._localize_media_path(
                     sc.tts_audio_path, media_dir, copied_cache
                 )
+        for clip in self.audio_clips:
+            clip.path = self._localize_media_path(clip.path, media_dir, copied_cache)
         return media_dir
 
     def save(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        self.package_media(p)
+        media_dir = self.package_media(p)
+        # Store packaged paths relative to the project file so a moved project
+        # folder stays self-contained. In-memory paths remain absolute for the UI.
+        def packaged_path(value: str) -> str:
+            if not value:
+                return ""
+            candidate = Path(value)
+            try:
+                return candidate.resolve().relative_to(p.parent.resolve()).as_posix()
+            except (OSError, ValueError):
+                return value
+
+        data = asdict(self)
+        data["settings"]["global_bg_audio_path"] = packaged_path(self.settings.global_bg_audio_path)
+        for chapter_data, chapter in zip(data["chapters"], self.chapters):
+            chapter_data["default_media_path"] = packaged_path(chapter.default_media_path)
+            chapter_data["bg_audio_path"] = packaged_path(chapter.bg_audio_path)
+            for scene_data, scene in zip(chapter_data["scenes"], chapter.scenes):
+                scene_data["media_path"] = packaged_path(scene.media_path)
+                scene_data["bg_audio_path"] = packaged_path(scene.bg_audio_path)
+                scene_data["tts_audio_path"] = packaged_path(scene.tts_audio_path)
+        for clip_data, clip in zip(data["audio_clips"], self.audio_clips):
+            clip_data["path"] = packaged_path(clip.path)
         with p.open("w", encoding="utf-8") as f:
-            json.dump(asdict(self), f, ensure_ascii=False, indent=2)
+            json.dump(data, f, ensure_ascii=False, indent=2)
 
     @classmethod
     def load(cls, path: str | Path) -> "VideoBookProject":
-        with Path(path).open("r", encoding="utf-8") as f:
+        project_path = Path(path)
+        with project_path.open("r", encoding="utf-8") as f:
             raw = json.load(f)
+
+        def resolve_media(value: str) -> str:
+            if not value:
+                return ""
+            media_path = Path(value)
+            if media_path.is_absolute():
+                return value
+            candidate = project_path.parent / media_path
+            return str(candidate.resolve()) if candidate.exists() else value
+
         settings_raw = raw.get("settings", {})
+        if settings_raw.get("global_bg_audio_path"):
+            settings_raw = dict(settings_raw)
+            settings_raw["global_bg_audio_path"] = resolve_media(settings_raw["global_bg_audio_path"])
         settings_fields = ProjectSettings.__dataclass_fields__
         settings = ProjectSettings(**{k: v for k, v in settings_raw.items() if k in settings_fields})
+        audio_clips = [
+            TimelineAudioClip(**{k: v for k, v in clip.items() if k in TimelineAudioClip.__dataclass_fields__})
+            for clip in raw.get("audio_clips", [])
+        ]
+        for clip in audio_clips:
+            clip.path = resolve_media(clip.path)
         chapters: list[Chapter] = []
         for ch_raw in raw.get("chapters", []):
             scene_fields = SceneBlock.__dataclass_fields__
-            scenes = [SceneBlock(**{k: v for k, v in s.items() if k in scene_fields}) for s in ch_raw.get("scenes", [])]
+            scenes = []
+            for scene_raw in ch_raw.get("scenes", []):
+                scene_data = {k: v for k, v in scene_raw.items() if k in scene_fields}
+                for key in ("media_path", "bg_audio_path", "tts_audio_path"):
+                    scene_data[key] = resolve_media(scene_data.get(key, ""))
+                scenes.append(SceneBlock(**scene_data))
             ch_data = {k: v for k, v in ch_raw.items() if k != "scenes"}
+            for key in ("default_media_path", "bg_audio_path"):
+                ch_data[key] = resolve_media(ch_data.get(key, ""))
             chapters.append(Chapter(**ch_data, scenes=scenes))
         return cls(
             title=raw.get("title", "VideoLibro"),
@@ -327,4 +413,5 @@ class VideoBookProject:
             source_file=raw.get("source_file", ""),
             settings=settings,
             chapters=chapters,
+            audio_clips=audio_clips,
         )
