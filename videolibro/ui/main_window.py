@@ -949,9 +949,27 @@ class MainWindow(QMainWindow):
         scene_form.addRow(ext_row)
 
         self.cmb_ken_burns = QComboBox()
-        self.cmb_ken_burns.addItems(["zoom_in", "zoom_out", "pan_left", "pan_right", "static"])
+        self.cmb_ken_burns.addItem("Avvicinamento lento", "zoom_in")
+        self.cmb_ken_burns.addItem("Allontanamento lento", "zoom_out")
+        self.cmb_ken_burns.addItem("Panoramica a sinistra", "pan_left")
+        self.cmb_ken_burns.addItem("Panoramica a destra", "pan_right")
+        self.cmb_ken_burns.addItem("Movimento diagonale", "drift")
+        self.cmb_ken_burns.addItem("Immagine fissa", "static")
         self.cmb_ken_burns.currentTextChanged.connect(self._on_scene_edited)
         scene_form.addRow("Movimento (Ken Burns):", self.cmb_ken_burns)
+
+        self.cmb_scene_transition = QComboBox()
+        self.cmb_scene_transition.addItem("Dissolvenza incrociata", "fade")
+        self.cmb_scene_transition.addItem("Dissolvenza in nero", "fade_black")
+        self.cmb_scene_transition.addItem("Taglio diretto", "cut")
+        self.cmb_scene_transition.currentIndexChanged.connect(self._on_scene_edited)
+        scene_form.addRow("Transizione dalla scena prima:", self.cmb_scene_transition)
+        self.spin_transition_duration = QDoubleSpinBox()
+        self.spin_transition_duration.setRange(0.0, 3.0)
+        self.spin_transition_duration.setSingleStep(0.1)
+        self.spin_transition_duration.setSuffix(" s")
+        self.spin_transition_duration.valueChanged.connect(self._on_scene_edited)
+        scene_form.addRow("Durata dissolvenza:", self.spin_transition_duration)
 
         self.spin_image_zoom = QDoubleSpinBox()
         self.spin_image_zoom.setRange(1.0, 3.0)
@@ -1345,6 +1363,9 @@ class MainWindow(QMainWindow):
             if self._timeline_audio_insert_position is not None
             else selected_entry.start_sec if selected_entry else 0.0
         )
+        # With no explicit cursor, append after the last soundtrack clip.
+        if self._timeline_audio_insert_position is None and self.project.audio_clips:
+            selected_start = max(selected_start, max(clip.end_sec for clip in self.project.audio_clips))
         start = max(0.0, min(project_duration, selected_start))
         if start >= project_duration:
             QMessageBox.information(self, "Fine timeline", "Seleziona un punto prima della fine della timeline.")
@@ -1491,6 +1512,10 @@ class MainWindow(QMainWindow):
             self._select_library_path(self.cmb_scene_library, sc.media_path)
             self.chk_use_ch_media.setChecked(sc.use_chapter_media)
             self.cmb_ken_burns.setCurrentText(sc.ken_burns)
+            self.cmb_scene_transition.setCurrentIndex(
+                max(0, self.cmb_scene_transition.findData(sc.transition))
+            )
+            self.spin_transition_duration.setValue(sc.transition_duration_sec)
             self.spin_image_zoom.setValue(sc.image_zoom)
             self.spin_image_x.setValue(sc.image_x)
             self.spin_image_y.setValue(sc.image_y)
@@ -1636,7 +1661,9 @@ class MainWindow(QMainWindow):
             sc.tts_duration_sec = 0.0
             sc.word_timings = []
         sc.use_chapter_media = self.chk_use_ch_media.isChecked()
-        sc.ken_burns = self.cmb_ken_burns.currentText()  # type: ignore[assignment]
+        sc.ken_burns = self.cmb_ken_burns.currentData() or "zoom_in"  # type: ignore[assignment]
+        sc.transition = self.cmb_scene_transition.currentData() or "fade"
+        sc.transition_duration_sec = self.spin_transition_duration.value()
         sc.image_zoom = self.spin_image_zoom.value()
         sc.image_x = self.spin_image_x.value()
         sc.image_y = self.spin_image_y.value()
@@ -1644,6 +1671,13 @@ class MainWindow(QMainWindow):
         sc.pause_override = self.chk_pause_override.isChecked()
         self.spin_pause.setEnabled(sc.pause_override)
         self._refresh_timeline_and_preview()
+        if self.sender() in {
+            self.cmb_ken_burns,
+            self.spin_image_zoom,
+            self.spin_image_x,
+            self.spin_image_y,
+        }:
+            self.preview_selected_scene_motion()
 
     def _on_preview_image_dragged(self, dx: float, dy: float) -> None:
         if self._updating_ui or self._sel_scene is None or not self.project.chapters:
@@ -1706,6 +1740,19 @@ class MainWindow(QMainWindow):
             Qt.TransformationMode.SmoothTransformation,
         )
         target_label.setPixmap(pix)
+
+    def preview_selected_scene_motion(self) -> None:
+        """Animate the selected still in the TV preview while editing its framing."""
+        if self._is_testing or self._is_listening_scene:
+            return
+        if not self._preview_motion_timer.isActive():
+            self._preview_motion_timer.start()
+            QTimer.singleShot(8000, self._stop_editor_motion_preview)
+
+    def _stop_editor_motion_preview(self) -> None:
+        if not self._is_testing and not self._is_listening_scene:
+            self._preview_motion_timer.stop()
+            self._refresh_preview_motion()
 
     def _on_karaoke_toggled(self, enabled: bool) -> None:
         self.project.settings.karaoke_enabled = enabled
@@ -2086,7 +2133,7 @@ class MainWindow(QMainWindow):
         if self.media_library_dir.is_dir():
             for p in sorted(self.media_library_dir.iterdir(), key=lambda x: x.name.casefold()):
                 if p.is_file() and p.suffix.lower() in {
-                    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".mov", ".avi", ".mkv", ".webm"
+                    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".mp4", ".mov", ".avi", ".mkv", ".webm"
                 }:
                     library_items.append((f"Libreria: {p.name}", str(p)))
         bg_dir = self.workspace_dir / "assets" / "backgrounds"
@@ -2106,13 +2153,16 @@ class MainWindow(QMainWindow):
             self.pick_chapter_media()
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Seleziona Immagine o Video per la Scena", str(self.workspace_dir), "Media (*.jpg *.jpeg *.png *.mp4 *.mov *.avi)"
+            self, "Seleziona Immagine o Video per la Scena", str(self.workspace_dir),
+            "Media (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.mp4 *.mov *.avi *.mkv *.webm)"
         )
         if not path:
             return
+        if not self._validate_visual_media(path):
+            return
         sc = self.project.chapters[self._sel_chapter].scenes[self._sel_scene]
         sc.media_path = path
-        sc.media_type = "video" if Path(path).suffix.lower() in {".mp4", ".mov", ".avi", ".mkv"} else "image"
+        sc.media_type = self._media_type_for_path(path)  # type: ignore[assignment]
         sc.use_chapter_media = False
         self._select_library_path(self.cmb_scene_library, path)
         self._populate_inspector()
@@ -2122,13 +2172,16 @@ class MainWindow(QMainWindow):
         if not self.project.chapters:
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Seleziona Sfondo del Capitolo", str(self.workspace_dir), "Media (*.jpg *.jpeg *.png *.mp4 *.mov *.avi)"
+            self, "Seleziona Sfondo del Capitolo", str(self.workspace_dir),
+            "Media (*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff *.mp4 *.mov *.avi *.mkv *.webm)"
         )
         if not path:
             return
+        if not self._validate_visual_media(path):
+            return
         ch = self.project.chapters[self._sel_chapter]
         ch.default_media_path = path
-        ch.default_media_type = "video" if Path(path).suffix.lower() in {".mp4", ".mov", ".avi", ".mkv"} else "image"
+        ch.default_media_type = self._media_type_for_path(path)  # type: ignore[assignment]
         self._select_library_path(self.cmb_chapter_library, path)
         self._populate_inspector()
         self._refresh_timeline_and_preview()
@@ -2137,7 +2190,7 @@ class MainWindow(QMainWindow):
         self.media_library_dir.mkdir(parents=True, exist_ok=True)
         paths = sorted(
             (p for p in self.media_library_dir.iterdir() if p.is_file() and p.suffix.lower() in {
-                ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".mp4", ".mov", ".avi", ".mkv", ".webm"
+                ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".mp4", ".mov", ".avi", ".mkv", ".webm"
             }),
             key=lambda p: p.name.casefold(),
         )
@@ -2213,6 +2266,22 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _media_type_for_path(path: str) -> str:
         return "video" if Path(path).suffix.lower() in {".mp4", ".mov", ".avi", ".mkv", ".webm"} else "image"
+
+    def _validate_visual_media(self, path: str) -> bool:
+        source = Path(path)
+        if not source.is_file():
+            QMessageBox.warning(self, "File non trovato", f"Il file selezionato non esiste:\n{source}")
+            return False
+        if source.suffix.lower() not in {".mp4", ".mov", ".avi", ".mkv", ".webm"}:
+            try:
+                from PIL import Image
+
+                with Image.open(source) as image:
+                    image.verify()
+            except Exception as exc:
+                QMessageBox.warning(self, "Immagine non valida", f"Non riesco ad aprire l'immagine selezionata:\n{exc}")
+                return False
+        return True
 
     def preview_scene_tts(self) -> None:
         if self._sel_scene is None:

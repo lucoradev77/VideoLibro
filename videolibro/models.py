@@ -35,6 +35,8 @@ class SceneBlock:
     media_path: str = ""
     media_type: MediaType = "none"
     ken_burns: KenBurnsMode = "zoom_in"
+    transition: str = "fade"
+    transition_duration_sec: float = 0.6
     image_zoom: float = 1.0
     image_x: float = 0.0
     image_y: float = 0.0

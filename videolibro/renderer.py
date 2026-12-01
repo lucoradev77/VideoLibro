@@ -65,23 +65,27 @@ def _append_timeline_audio_inputs(
         if clip.loop:
             args.extend(["-stream_loop", "-1"])
         args.extend(["-ss", f"{source_start:.3f}", "-t", f"{overlap_duration:.3f}", "-i", clip.path])
+        music_source_duration = min(overlap_duration, max(0.0, clip.source_duration_sec - source_start))
+        if clip.loop and clip.source_duration_sec > 0:
+            music_source_duration = overlap_duration
+        music_label = f"{label}_source"
         filters.append(
-            f"[{next_input}:a]atrim=duration={overlap_duration:.3f},"
+            f"[{next_input}:a]atrim=duration={music_source_duration:.3f},"
             f"volume={max(0.0, min(1.0, clip.volume)):.3f},"
             f"adelay={delay_ms}|{delay_ms},apad=whole_dur={segment_duration:.3f},"
             f"atrim=duration={segment_duration:.3f},"
-            + f"anull[{label}]"
+            + f"anull[{music_label}]"
         )
         if duck_speech_duration is not None:
             filters.append(
                 _timeline_duck_filter(
-                    label, clip, timeline_start, segment_duration,
+                    music_label, clip, timeline_start, segment_duration,
                     duck_speech_duration, ducking_factor,
                 )
             )
-            labels.append(f"[{label}_duck]")
+            labels.append(f"[{music_label}_duck]")
         else:
-            labels.append(f"[{label}]")
+            labels.append(f"[{music_label}]")
         next_input += 1
     return next_input, labels
 
@@ -517,28 +521,44 @@ def render_preview_frame(
                     scene = project.chapters[entry.chapter_index].scenes[entry.scene_index or 0]
                     mode = scene.ken_burns
                     image_zoom, image_x, image_y = scene.image_zoom, scene.image_x, scene.image_y
-                # The manual framing defines the opening shot; Ken Burns motion is
-                # applied from that same zoom/position as time advances.
+                # Smoothstep motion avoids abrupt starts and stops in the preview.
+                eased = progress * progress * (3.0 - 2.0 * progress)
                 if mode == "zoom_in":
-                    motion_zoom, motion_x = 1.0 + 0.14 * progress, 0.0
+                    motion_zoom, motion_x = 1.0 + 0.20 * eased, 0.10 * eased
+                    motion_y = 0.08 * eased
                 elif mode == "zoom_out":
-                    motion_zoom, motion_x = 1.14 - 0.14 * progress, 0.0
+                    motion_zoom, motion_x = 1.20 - 0.20 * eased, 0.10 * eased
+                    motion_y = -0.08 * eased
                 elif mode == "pan_left":
-                    motion_zoom, motion_x = 1.12, -progress
+                    motion_zoom, motion_x = 1.18, -0.75 * eased
+                    motion_y = 0.0
                 elif mode == "pan_right":
-                    motion_zoom, motion_x = 1.12, progress
+                    motion_zoom, motion_x = 1.18, 0.75 * eased
+                    motion_y = 0.0
+                elif mode == "drift":
+                    motion_zoom, motion_x = 1.05 + 0.10 * eased, -0.45 * eased
+                    motion_y = 0.08 * eased
                 else:
                     motion_zoom, motion_x = 1.0, 0.0
+                    motion_y = 0.0
                 zoom = motion_zoom * image_zoom
                 zw, zh = int(nw * zoom), int(nh * zoom)
                 resized = resized.resize((zw, zh), Image.Resampling.LANCZOS)
                 max_left, max_top = max(0, zw - w), max(0, zh - h)
                 base_left = max_left / 2 - motion_x * max_left / 2
                 left = max(0, min(max_left, int(base_left - w * image_x / 2)))
-                top = max(0, min(max_top, int(max_top / 2 - h * image_y / 2)))
+                top = max(0, min(max_top, int(max_top / 2 - motion_y * max_top / 2 - h * image_y / 2)))
                 canvas = resized.crop((left, top, left + w, top + h))
         except Exception:
-            pass
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle((0, 0, w, h), fill=(42, 18, 24, 255))
+            draw.text((24, 24), f"Immagine non leggibile: {Path(entry.media_path).name}",
+                      font=_get_sans_font(18, bold=True), fill=(255, 215, 215, 255))
+    elif entry.media_type == "image" and entry.media_path:
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle((0, 0, w, h), fill=(42, 18, 24, 255))
+        draw.text((24, 24), f"Immagine mancante: {Path(entry.media_path).name}",
+                  font=_get_sans_font(18, bold=True), fill=(255, 215, 215, 255))
     elif entry.media_type == "video" and entry.media_path:
         # Subtle indicator backdrop for video clips
         draw_bg = ImageDraw.Draw(canvas)
@@ -568,23 +588,37 @@ def _zoompan_filter(mode: KenBurnsMode, width: int, height: int, fps: int, frame
     base = f"scale={pre_w}:{pre_h}:force_original_aspect_ratio=increase,crop={pre_w}:{pre_h},setsar=1"
 
     if mode == "zoom_out":
-        motion_z = f"max(1.0,1.14-0.14*on/({frames}-1))"
-        motion_x = "0"
+        eased = f"(0.5-0.5*cos(PI*on/({frames}-1)))"
+        motion_z = f"max(1.0,1.20-0.20*{eased})"
+        motion_x = f"0.10*{eased}"
     elif mode == "pan_left":
-        motion_z = "1.12"
-        motion_x = f"-(on/({frames}-1))"
+        motion_z = "1.18"
+        motion_x = f"-0.75*(0.5-0.5*cos(PI*on/({frames}-1)))"
     elif mode == "pan_right":
-        motion_z = "1.12"
-        motion_x = f"(on/({frames}-1))"
+        motion_z = "1.18"
+        motion_x = f"0.75*(0.5-0.5*cos(PI*on/({frames}-1)))"
+    elif mode == "drift":
+        motion_z = f"1.05+0.10*(0.5-0.5*cos(PI*on/({frames}-1)))"
+        motion_x = f"-0.45*(0.5-0.5*cos(PI*on/({frames}-1)))"
+        motion_y = f"0.08*(0.5-0.5*cos(PI*on/({frames}-1)))"
     elif mode == "static":
         motion_z = "1.0"
         motion_x = "0"
+        motion_y = "0"
     else:  # zoom_in
-        motion_z = f"min(1.14,1.0+0.14*on/({frames}-1))"
-        motion_x = "0"
+        eased = f"(0.5-0.5*cos(PI*on/({frames}-1)))"
+        motion_z = f"min(1.20,1.0+0.20*{eased})"
+        motion_x = f"0.10*{eased}"
+        motion_y = f"0.08*{eased}"
+    if mode == "zoom_out":
+        motion_y = f"-0.08*(0.5-0.5*cos(PI*on/({frames}-1)))"
+    elif mode in {"pan_left", "pan_right"}:
+        motion_y = "0"
+    elif mode == "static":
+        motion_y = "0"
     zp = (f"zoompan=z='min(3.0,({motion_z})*{image_zoom:.4f})':"
           f"x='iw/2-(iw/zoom/2)+({motion_x})*(iw-iw/zoom)/2-({image_x:.4f})*(iw-iw/zoom)/2':"
-          f"y='ih/2-(ih/zoom/2)-({image_y:.4f})*(ih-ih/zoom)/2':"
+          f"y='ih/2-(ih/zoom/2)+({motion_y})*(ih-ih/zoom)/2-({image_y:.4f})*(ih-ih/zoom)/2':"
           f"d=1:s={width}x{height}:fps={fps}")
     return f"{base},{zp}"
 
@@ -760,6 +794,29 @@ def export_project_to_mp4(
             ch = project.chapters[entry.chapter_index]
             dur = entry.duration_sec
             frames = int(round(dur * fps))
+            previous_scene = None
+            if entry.kind == "scene" and entry.scene_index:
+                if entry.scene_index > 0:
+                    previous_scene = ch.scenes[entry.scene_index - 1]
+                else:
+                    for prior_chapter in reversed(project.chapters[:entry.chapter_index]):
+                        if prior_chapter.scenes:
+                            previous_scene = prior_chapter.scenes[-1]
+                            break
+            if entry.kind == "title_card" and entry.chapter_index > 0:
+                for prior_chapter in reversed(project.chapters[:entry.chapter_index]):
+                    if prior_chapter.scenes:
+                        previous_scene = prior_chapter.scenes[-1]
+                        break
+            transition = previous_scene.transition if previous_scene else "cut"
+            transition_duration = min(
+                max(0.0, previous_scene.transition_duration_sec if previous_scene else 0.0),
+                dur * 0.45,
+            )
+            fade_out_st = max(0.0, dur - 0.30)
+            bg_input = ""
+            bg_label = "[bg]"
+            overlay_start = 0.0
 
             # Render RGBA overlay PNG. When karaoke is enabled, use a short
             # overlay image sequence so the highlight follows the narration.
@@ -825,6 +882,20 @@ def export_project_to_mp4(
                 bg_hex = project.settings.bg_fallback_color.lstrip("#")
                 args += ["-f", "lavfi", "-t", f"{dur:.2f}", "-i", f"color=c=0x{bg_hex}:s={w}x{h}:r={fps}"]
                 v_base = "[0:v]null[bg]"
+            if transition == "fade_black" and transition_duration > 0:
+                bg_input = (
+                    f"[bg]fade=t=in:st=0:d={transition_duration:.2f},"
+                    f"fade=t=out:st={max(0.0, dur-transition_duration):.2f}:d={transition_duration:.2f}[bg_trans];"
+                )
+                bg_label = "[bg_trans]"
+                overlay_start = transition_duration
+            elif transition == "fade" and transition_duration > 0:
+                bg_input = f"[bg]fade=t=in:st=0:d={transition_duration:.2f}[bg_trans];"
+                bg_label = "[bg_trans]"
+                overlay_start = 0.0
+            else:
+                bg_input, bg_label = "", "[bg]"
+                overlay_start = 0.0
 
             # Overlay input 1
             if overlay_sequence:
@@ -837,12 +908,11 @@ def export_project_to_mp4(
             else:
                 args += ["-loop", "1", "-t", f"{dur:.2f}", "-i", str(overlay_png)]
                 overlay_input = "[1:v]"
-
-            fade_out_st = max(0.1, dur - 0.35)
             v_filter = (
-                f"{v_base};"
-                f"{overlay_input}format=rgba,fade=t=in:st=0:d=0.35:alpha=1,fade=t=out:st={fade_out_st:.2f}:d=0.35:alpha=1[ov];"
-                f"[bg][ov]overlay=0:0:shortest=1,trim=duration={dur:.2f},setpts=PTS-STARTPTS[vout]"
+                f"{v_base};{bg_input}"
+                f"{overlay_input}format=rgba,fade=t=in:st={overlay_start:.2f}:d={max(0.01, transition_duration):.2f}:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.2f}:d=0.30:alpha=1[ov];"
+                f"{bg_label}[ov]overlay=0:0:shortest=1,trim=duration={dur:.2f},setpts=PTS-STARTPTS[vout]"
             )
 
             a_inputs: list[str] = []
@@ -864,7 +934,12 @@ def export_project_to_mp4(
                 a_filters,
                 next_in,
                 f"timeline_{idx}_",
-                duck_speech_duration=None,
+                duck_speech_duration=(
+                    max(0.01, min(dur, entry.narration_duration_sec or dur))
+                    if tts_path and project.settings.auto_ducking and entry.kind == "scene"
+                    else None
+                ),
+                ducking_factor=project.settings.ducking_factor,
             )
             a_inputs.extend(timeline_audio_inputs)
 
@@ -1051,7 +1126,12 @@ def export_project_to_mp3(
                 filters,
                 next_input,
                 f"timeline_audio_{index}_",
-                duck_speech_duration=None,
+                duck_speech_duration=(
+                    max(0.01, min(duration, entry.narration_duration_sec or duration))
+                    if has_tts and project.settings.auto_ducking
+                    else None
+                ),
+                ducking_factor=project.settings.ducking_factor,
             )
             labels.extend(timeline_audio_inputs)
             segment = tmp_dir / f"audio_{index:04d}.mp3"

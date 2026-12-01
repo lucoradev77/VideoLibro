@@ -238,8 +238,13 @@ class ChapterMediaCard(QFrame):
         grid.setSpacing(6)
 
         self.cmb_motion = QComboBox()
-        self.cmb_motion.addItems(["zoom_in", "zoom_out", "pan_left", "pan_right", "static"])
-        self.cmb_motion.setCurrentText(self._ken_burns)
+        self.cmb_motion.addItem("Avvicinamento lento", "zoom_in")
+        self.cmb_motion.addItem("Allontanamento lento", "zoom_out")
+        self.cmb_motion.addItem("Panoramica a sinistra", "pan_left")
+        self.cmb_motion.addItem("Panoramica a destra", "pan_right")
+        self.cmb_motion.addItem("Movimento diagonale", "drift")
+        self.cmb_motion.addItem("Immagine fissa", "static")
+        self.cmb_motion.setCurrentIndex(max(0, self.cmb_motion.findData(self._ken_burns)))
         self.cmb_motion.currentTextChanged.connect(self._on_controls_changed)
 
         self.spin_zoom = QDoubleSpinBox()
@@ -299,7 +304,7 @@ class ChapterMediaCard(QFrame):
             self.lbl_file.setToolTip(self._media_path or "")
             idx = self.cmb_library.findData(self._media_path)
             self.cmb_library.setCurrentIndex(idx if idx >= 0 else 0)
-            self.cmb_motion.setCurrentText(self._ken_burns)
+            self.cmb_motion.setCurrentIndex(max(0, self.cmb_motion.findData(self._ken_burns)))
             self.spin_zoom.setValue(self._zoom)
             self.spin_x.setValue(self._x)
             self.spin_y.setValue(self._y)
@@ -342,7 +347,7 @@ class ChapterMediaCard(QFrame):
     def _on_controls_changed(self) -> None:
         if self._updating:
             return
-        self._ken_burns = self.cmb_motion.currentText()
+        self._ken_burns = self.cmb_motion.currentData() or "zoom_in"
         self._zoom = self.spin_zoom.value()
         self._x = self.spin_x.value()
         self._y = self.spin_y.value()
