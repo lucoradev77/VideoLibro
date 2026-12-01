@@ -180,17 +180,10 @@ class VideoBookProject:
     audio_clips: list[TimelineAudioClip] = field(default_factory=list)
 
     def compute_timeline(self) -> list[TimelineEntry]:
-        """Compute sequential timeline entries across all chapters and scenes."""
+        """Compute scene and chapter entries; music is edited on the audio lane only."""
         entries: list[TimelineEntry] = []
         cursor = 0.0
         for c_idx, ch in enumerate(self.chapters):
-            ch_audio = (
-                ch.bg_audio_path
-                if ch.bg_audio_path
-                else (self.settings.global_bg_audio_path if ch.bg_audio_enabled else "")
-            )
-            ch_vol = ch.bg_audio_volume if ch.bg_audio_path else self.settings.global_bg_audio_volume
-
             if ch.show_title_card:
                 entries.append(
                     TimelineEntry(
@@ -203,8 +196,8 @@ class VideoBookProject:
                         media_path=ch.default_media_path,
                         media_type=ch.default_media_type,
                         narration_duration_sec=0.0,
-                        bg_audio_path=ch_audio,
-                        bg_audio_volume=ch_vol,
+                        bg_audio_path="",
+                        bg_audio_volume=0.0,
                         bg_audio_is_scene_override=False,
                         bg_audio_combines_global=False,
                         has_tts=False,
@@ -215,31 +208,6 @@ class VideoBookProject:
             for s_idx, sc in enumerate(ch.scenes):
                 media_path = ch.default_media_path if sc.use_chapter_media else sc.media_path
                 media_type = ch.default_media_type if sc.use_chapter_media else sc.media_type
-                if sc.bg_audio_enabled is False:
-                    scene_audio_path = ""
-                elif sc.bg_audio_path:
-                    scene_audio_path = sc.bg_audio_path
-                else:
-                    scene_audio_path = ch_audio
-                scene_audio_combined = False
-                if (
-                    sc.bg_audio_path
-                    and not ch.bg_audio_path
-                    and self.settings.global_bg_audio_path
-                    and ch.bg_audio_enabled
-                ):
-                    scene_audio_path = f"{self.settings.global_bg_audio_path}\0{sc.bg_audio_path}"
-                    scene_audio_combined = True
-                scene_audio_volume = (
-                    sc.bg_audio_volume
-                    if sc.bg_audio_volume is not None
-                    else (
-                        (sc.bg_audio_volume if sc.bg_audio_path and sc.bg_audio_volume is not None
-                         else ch.bg_audio_volume if ch.bg_audio_path else self.settings.global_bg_audio_volume)
-                        if scene_audio_path
-                        else 0.0
-                    )
-                )
                 pause = sc.pause_after_sec if sc.pause_override else self.settings.global_pause_sec
                 dur = max(2.0, sc.tts_duration_sec if sc.tts_duration_sec > 0 else sc.duration_sec) + pause
                 preview_txt = sc.text.strip().replace("\n", " ")
@@ -256,10 +224,10 @@ class VideoBookProject:
                         media_path=media_path,
                         media_type=media_type,
                         narration_duration_sec=max(2.0, sc.tts_duration_sec if sc.tts_duration_sec > 0 else sc.duration_sec),
-                        bg_audio_path=scene_audio_path,
-                        bg_audio_volume=scene_audio_volume,
-                        bg_audio_is_scene_override=bool(sc.bg_audio_path or sc.bg_audio_enabled is False),
-                        bg_audio_combines_global=scene_audio_combined,
+                        bg_audio_path="",
+                        bg_audio_volume=0.0,
+                        bg_audio_is_scene_override=False,
+                        bg_audio_combines_global=False,
                         has_tts=bool(sc.tts_audio_path),
                         pause_sec=pause,
                     )
@@ -415,3 +383,85 @@ class VideoBookProject:
             chapters=chapters,
             audio_clips=audio_clips,
         )
+
+    def migrate_legacy_audio_to_timeline(self) -> int:
+        """Move legacy chapter/scene music settings into sequential timeline clips."""
+        occupied = list(self.audio_clips)
+        added = 0
+        cursor = 0.0
+        for chapter in self.chapters:
+            chapter_start = cursor
+            chapter_duration = (chapter.title_card_duration if chapter.show_title_card else 0.0)
+            chapter_duration += sum(
+                max(2.0, scene.tts_duration_sec if scene.tts_duration_sec > 0 else scene.duration_sec)
+                + (scene.pause_after_sec if scene.pause_override else self.settings.global_pause_sec)
+                for scene in chapter.scenes
+            )
+            chapter_end = chapter_start + chapter_duration
+            chapter_path = chapter.bg_audio_path or (
+                self.settings.global_bg_audio_path if chapter.bg_audio_enabled else ""
+            )
+            chapter_volume = (
+                chapter.bg_audio_volume if chapter.bg_audio_path
+                else self.settings.global_bg_audio_volume
+            )
+            chapter_migrated = False
+            if chapter_path and Path(chapter_path).is_file() and chapter_end > chapter_start:
+                try:
+                    from .tts_engine import get_audio_duration
+
+                    source_duration = get_audio_duration(chapter_path)
+                    if source_duration > 0 and not any(
+                        clip.start_sec < chapter_end and clip.end_sec > chapter_start
+                        for clip in occupied
+                    ):
+                        clip = TimelineAudioClip(
+                            chapter_path, chapter_start, chapter_duration,
+                            source_duration, volume=chapter_volume, loop=True,
+                        )
+                        self.audio_clips.append(clip)
+                        occupied.append(clip)
+                        added += 1
+                        chapter_migrated = True
+                except Exception:
+                    pass
+
+            for scene_index, scene in enumerate(chapter.scenes):
+                scene_start = chapter_start + (chapter.title_card_duration if chapter.show_title_card else 0.0)
+                scene_start += sum(
+                    max(2.0, prior.tts_duration_sec if prior.tts_duration_sec > 0 else prior.duration_sec)
+                    + (prior.pause_after_sec if prior.pause_override else self.settings.global_pause_sec)
+                    for prior in chapter.scenes[:scene_index]
+                )
+                scene_duration = max(2.0, scene.tts_duration_sec if scene.tts_duration_sec > 0 else scene.duration_sec)
+                scene_duration += scene.pause_after_sec if scene.pause_override else self.settings.global_pause_sec
+                scene_path = scene.bg_audio_path
+                if scene_path and Path(scene_path).is_file() and not any(
+                        not chapter_migrated
+                        and clip.start_sec < scene_start + scene_duration and clip.end_sec > scene_start
+                    for clip in occupied
+                ):
+                    try:
+                        from .tts_engine import get_audio_duration
+
+                        source_duration = get_audio_duration(scene_path)
+                        if source_duration > 0:
+                            clip = TimelineAudioClip(
+                                scene_path, scene_start, scene_duration, source_duration,
+                                volume=scene.bg_audio_volume if scene.bg_audio_volume is not None else chapter_volume,
+                                loop=True,
+                            )
+                            self.audio_clips.append(clip)
+                            occupied.append(clip)
+                            added += 1
+                    except Exception:
+                        pass
+            chapter.bg_audio_path = ""
+            chapter.bg_audio_enabled = False
+            for scene in chapter.scenes:
+                scene.bg_audio_path = ""
+                scene.bg_audio_enabled = False
+                scene.bg_audio_volume = None
+            cursor = chapter_end
+        self.settings.global_bg_audio_path = ""
+        return added

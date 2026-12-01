@@ -167,6 +167,37 @@ def test_legacy_project_without_timeline_audio_loads(tmp_path) -> None:
     assert loaded.audio_clips == []
 
 
+def test_legacy_chapter_and_scene_music_migrate_to_sequential_timeline_clips(tmp_path, monkeypatch) -> None:
+    chapter_music = tmp_path / "chapter.mp3"
+    scene_music = tmp_path / "scene.mp3"
+    chapter_music.write_bytes(b"chapter")
+    scene_music.write_bytes(b"scene")
+    chapter = Chapter(
+        title_card_duration=2.0,
+        bg_audio_path=str(chapter_music),
+        bg_audio_volume=0.3,
+        scenes=[
+            SceneBlock(duration_sec=3.0, bg_audio_path=str(scene_music), bg_audio_volume=0.6),
+            SceneBlock(duration_sec=4.0),
+        ],
+    )
+    project = VideoBookProject(chapters=[chapter])
+    monkeypatch.setattr("videolibro.tts_engine.get_audio_duration", lambda _path: 10.0)
+
+    migrated = project.migrate_legacy_audio_to_timeline()
+
+    assert migrated == 1
+    assert len(project.audio_clips) == 1
+    assert project.audio_clips[0].start_sec == 0.0
+    assert project.audio_clips[0].duration_sec == 2.0 + 3.8 + 4.8
+    assert project.audio_clips[0].volume == 0.3
+    assert project.audio_clips[0].loop
+    assert project.audio_clips[0].path == str(chapter_music)
+    assert chapter.bg_audio_path == ""
+    assert chapter.scenes[0].bg_audio_path == ""
+    assert project.compute_timeline()[0].bg_audio_path == ""
+
+
 def test_chapter_audio_can_be_applied_to_the_whole_chapter(tmp_path, monkeypatch) -> None:
     audio_path = tmp_path / "chapter.wav"
     audio_path.write_bytes(b"audio")

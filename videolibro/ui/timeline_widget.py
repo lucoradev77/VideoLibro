@@ -307,27 +307,16 @@ class TimelineWidget(QWidget):
         original_start, original_source_start, original_duration = self._audio_drag_values
         delta = (event.position().x() - self._audio_drag_x) / self._px_per_sec
         minimum_duration = 0.25
-        ordered = sorted(
-            (i, other) for i, other in enumerate(self._audio_clips) if i != index
-        )
-        previous_end = max(
-            (other.end_sec for _, other in ordered if other.end_sec <= original_start),
-            default=0.0,
-        )
-        next_start = min(
-            (other.start_sec for _, other in ordered if other.start_sec >= original_start + original_duration),
-            default=self._total_duration,
-        )
         original_end = original_start + original_duration
 
         if self._audio_drag_mode == "move":
-            new_start = max(previous_end, min(next_start - original_duration, original_start + delta))
+            new_start = max(0.0, min(self._total_duration - original_duration, original_start + delta))
             clip.start_sec = new_start
         elif self._audio_drag_mode == "left":
             lower = (
-                previous_end
+                0.0
                 if clip.loop
-                else max(previous_end, original_start - original_source_start)
+                else max(0.0, original_start - original_source_start)
             )
             new_start = max(lower, min(original_end - minimum_duration, original_start + delta))
             clip.start_sec = new_start
@@ -337,7 +326,7 @@ class TimelineWidget(QWidget):
             clip.duration_sec = original_end - new_start
         elif self._audio_drag_mode == "right":
             source_limit = clip.source_duration_sec - original_source_start
-            max_duration = next_start - original_start
+            max_duration = self._total_duration - original_start
             if not clip.loop:
                 max_duration = min(max_duration, source_limit)
             new_duration = max(minimum_duration, min(max_duration, original_duration + delta))

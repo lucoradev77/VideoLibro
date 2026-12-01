@@ -845,12 +845,9 @@ def export_project_to_mp4(
                 f"[bg][ov]overlay=0:0:shortest=1,trim=duration={dur:.2f},setpts=PTS-STARTPTS[vout]"
             )
 
-            # Audio mixing (TTS + optional background music with auto-ducking)
-            has_bg_music = bool(entry.bg_audio_path and Path(entry.bg_audio_path).exists())
             a_inputs: list[str] = []
             a_filters: list[str] = []
             next_in = 2
-            bg_paths = entry.bg_audio_path.split("\0", 1) if has_bg_music else []
 
             if tts_path:
                 args += ["-i", tts_path]
@@ -858,43 +855,6 @@ def export_project_to_mp4(
                 a_filters.append(f"[{next_in}:a]atrim=0:{speech_dur:.2f},apad=whole_dur={dur:.2f},atrim=0:{dur:.2f}[tts]")
                 a_inputs.append("[tts]")
                 next_in += 1
-
-            if has_bg_music:
-                chapter = project.chapters[entry.chapter_index]
-                if len(bg_paths) == 2:
-                    args += ["-stream_loop", "-1", "-ss", f"{entry.start_sec:.2f}", "-t", f"{dur:.2f}", "-i", bg_paths[0]]
-                    args += ["-stream_loop", "-1", "-t", f"{dur:.2f}", "-i", bg_paths[1]]
-                    a_filters.append(f"[{next_in}:a]volume={project.settings.global_bg_audio_volume:.3f}[bg_global]")
-                    a_filters.append(f"[{next_in + 1}:a]volume={entry.bg_audio_volume:.3f}[bg_scene]")
-                    a_filters.append("[bg_global][bg_scene]amix=inputs=2:duration=first:normalize=0[bgmix]")
-                    bg_input_label = "[bgmix]"
-                    next_in += 2
-                else:
-                    audio_seek = entry.start_sec if chapter.bg_audio_enabled and not entry.bg_audio_is_scene_override else 0.0
-                    args += ["-stream_loop", "-1", "-ss", f"{audio_seek:.2f}", "-t", f"{dur:.2f}", "-i", bg_paths[0]]
-                    bg_input_label = f"[{next_in}:a]"
-                vol = max(0.0, min(1.0, entry.bg_audio_volume))
-                speech_dur = max(0.01, min(dur, entry.narration_duration_sec or dur))
-                scene = project.chapters[entry.chapter_index].scenes[entry.scene_index or 0] if entry.kind == "scene" else None
-                if (tts_path and project.settings.auto_ducking and scene is not None
-                        and not entry.bg_audio_is_scene_override):
-                    factor = max(0.0, min(1.0, project.settings.ducking_factor))
-                    duck_start = max(0.0, speech_dur - 0.55)
-                    duck_end = min(dur, speech_dur + 0.35)
-                    duck_filter = (
-                        f"volume='if(lt(t,{duck_start:.2f}),{vol:.4f},"
-                        f"if(lt(t,{duck_end:.2f}),{vol:.4f}-({vol * (1.0-factor):.4f})*"
-                        f"(t-{duck_start:.2f})/{max(0.01, duck_end-duck_start):.2f},{vol * factor:.4f}))':eval=frame"
-                    )
-                    a_filters.append(f"{bg_input_label}{duck_filter},atrim=0:{dur:.2f},afade=t=out:st={max(0.0, speech_dur - 0.12):.2f}:d=0.12,afade=t=in:st={speech_dur:.2f}:d=0.35[bgm]")
-                else:
-                    if len(bg_paths) != 2:
-                        a_filters.append(f"{bg_input_label}volume={vol:.3f},atrim=0:{dur:.2f}[bgm]")
-                    else:
-                        a_filters.append(f"{bg_input_label}atrim=0:{dur:.2f}[bgm]")
-                a_inputs.append("[bgm]")
-                if len(bg_paths) != 2:
-                    next_in += 1
 
             next_in, timeline_audio_inputs = _append_timeline_audio_inputs(
                 project.audio_clips,
@@ -904,12 +864,7 @@ def export_project_to_mp4(
                 a_filters,
                 next_in,
                 f"timeline_{idx}_",
-                duck_speech_duration=(
-                    max(0.01, min(dur, entry.narration_duration_sec or dur))
-                    if tts_path and project.settings.auto_ducking and entry.kind == "scene"
-                    else None
-                ),
-                ducking_factor=project.settings.ducking_factor,
+                duck_speech_duration=None,
             )
             a_inputs.extend(timeline_audio_inputs)
 
@@ -1088,42 +1043,6 @@ def export_project_to_mp3(
                 filters.append(f"[0:a]atrim=0:{speech_duration:.2f},apad=whole_dur={duration:.2f},atrim=0:{duration:.2f}[tts]")
                 labels.append("[tts]")
                 next_input = 1
-            has_music = bool(entry.bg_audio_path and Path(entry.bg_audio_path).is_file())
-            if has_music:
-                chapter = project.chapters[entry.chapter_index]
-                bg_paths = entry.bg_audio_path.split("\0", 1)
-                if len(bg_paths) == 2:
-                    args += ["-stream_loop", "-1", "-ss", f"{entry.start_sec:.2f}", "-t", f"{duration:.2f}", "-i", bg_paths[0]]
-                    args += ["-stream_loop", "-1", "-t", f"{duration:.2f}", "-i", bg_paths[1]]
-                    filters.append(f"[{next_input}:a]volume={project.settings.global_bg_audio_volume:.3f}[bg_global]")
-                    filters.append(f"[{next_input + 1}:a]volume={entry.bg_audio_volume:.3f}[bg_scene]")
-                    filters.append("[bg_global][bg_scene]amix=inputs=2:duration=first:normalize=0[bgmix]")
-                    bg_input_label = "[bgmix]"
-                    next_input += 2
-                else:
-                    audio_seek = entry.start_sec if chapter.bg_audio_enabled and not entry.bg_audio_is_scene_override else 0.0
-                    args += ["-stream_loop", "-1", "-ss", f"{audio_seek:.2f}", "-t", f"{duration:.2f}", "-i", bg_paths[0]]
-                    bg_input_label = f"[{next_input}:a]"
-                volume = max(0.0, min(1.0, entry.bg_audio_volume))
-                speech_duration = max(0.01, min(duration, entry.narration_duration_sec or duration))
-                if has_tts and project.settings.auto_ducking and not entry.bg_audio_is_scene_override:
-                    factor = max(0.0, min(1.0, project.settings.ducking_factor))
-                    duck_start = max(0.0, speech_duration - 0.55)
-                    duck_end = min(duration, speech_duration + 0.35)
-                    duck_filter = (
-                        f"volume='if(lt(t,{duck_start:.2f}),{volume:.4f},"
-                        f"if(lt(t,{duck_end:.2f}),{volume:.4f}-({volume * (1.0-factor):.4f})*"
-                        f"(t-{duck_start:.2f})/{max(0.01, duck_end-duck_start):.2f},{volume * factor:.4f}))':eval=frame"
-                    )
-                    filters.append(f"{bg_input_label}{duck_filter},atrim=0:{duration:.2f},afade=t=out:st={max(0.0, speech_duration - 0.12):.2f}:d=0.12,afade=t=in:st={speech_duration:.2f}:d=0.35[bgm]")
-                else:
-                    if len(bg_paths) != 2:
-                        filters.append(f"{bg_input_label}volume={volume:.3f},atrim=0:{duration:.2f}[bgm]")
-                    else:
-                        filters.append(f"{bg_input_label}atrim=0:{duration:.2f}[bgm]")
-                labels.append("[bgm]")
-                if len(bg_paths) != 2:
-                    next_input += 1
             next_input, timeline_audio_inputs = _append_timeline_audio_inputs(
                 project.audio_clips,
                 entry.start_sec,
@@ -1132,12 +1051,7 @@ def export_project_to_mp3(
                 filters,
                 next_input,
                 f"timeline_audio_{index}_",
-                duck_speech_duration=(
-                    max(0.01, min(duration, entry.narration_duration_sec or duration))
-                    if has_tts and project.settings.auto_ducking
-                    else None
-                ),
-                ducking_factor=project.settings.ducking_factor,
+                duck_speech_duration=None,
             )
             labels.extend(timeline_audio_inputs)
             segment = tmp_dir / f"audio_{index:04d}.mp3"
